@@ -187,8 +187,17 @@ class NNSystem():
         self.ramb[start_idx-2, 8] = 1                       # transmit program counter A
         if self.aux_active:
             self.ramb[start_idx-1, 7] = 1                   # transmit aux data
-        for (ii, x) in enumerate(self.detb_active + self.imub_active + [self.acc_active]):
+        for (ii, x) in enumerate(self.detb_active):
             if x:                                           # detector is active
+                # set source selector bits (UART Rx Mux)
+                for jj in range(ni_bsel):
+                    self.ramb[start_idx+jj, 0:6] = bitfield(ii, 6)
+                # set flow enable bit (DetB Rx En)
+                for jj in range(ni_bsel-1):
+                    self.ramb[start_idx+jj+1, 6] = 1
+                start_idx += ni_bsel + ceil(t_bsel_holdoff/t_state_b)
+        for (ii, x) in enumerate(self.imub_active + [self.acc_active]):
+            if x:                                           # IMU board is active
                 # set source selector bits (UART Rx Mux)
                 for jj in range(ni_bsel):
                     self.ramb[start_idx+jj, 0:6] = bitfield(ii, 6)
