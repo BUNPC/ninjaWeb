@@ -7,16 +7,17 @@ import numpy as np
 class NNSharedMemory:
     # Status shared memory
     STATUS_SHM_NAME = "nn_status_shm"
-    STATUS_SHM_FIELDS_INIT = [('run', False), \
-                              ('disp_rbuf_rd_idx', 0), \
-                              ('disp_rbuf_wr_idx', 0), \
-                              ('raw_rbuf_rd_idx', 0), \
-                              ('raw_rbuf_wr_idx', 0), \
+    STATUS_SHM_FIELDS_INIT = [('run', False),\
+                              ('disp_rbuf_rd_idx', 0),\
+                              ('disp_rbuf_wr_idx', 0),\
+                              ('raw_rbuf_rd_idx', 0),\
+                              ('raw_rbuf_wr_idx', 0),\
                               ('power_calib', False), \
+                              ('fast_power_calib', False), \
                               ('sig_level_tuning', False),\
                               ('delta_OD', False),\
                               ('update_statemap_file', False),\
-                              ('shutdown', False) ]
+                              ('shutdown', False)]
     STATUS_SHM_IDX = dict([ (key[0], idx) for idx, key in enumerate(STATUS_SHM_FIELDS_INIT) ])
     STATUS_SHM_SIZE = len(STATUS_SHM_FIELDS_INIT)
 
@@ -29,6 +30,11 @@ class NNSharedMemory:
     DISP_RBUF_TIME_SIZE = 2**8
     DISP_RBUF_TIME_INIT = [float('nan')] * DISP_RBUF_TIME_SIZE
 
+    # Accelerometer ring buffer
+    ACC_RBUF_NAME = "nn_acc_rbuf"
+    ACC_RBUF_SIZE = 2**8
+    ACC_RBUF_INIT = [float('nan')] * ACC_RBUF_SIZE
+
     # Raw data ring buffer
     # one state packet per slot, this avoids packets wrapping across the end of the buffer
     RAW_RBUF_NAME = "nn_raw_rbuf"
@@ -38,7 +44,7 @@ class NNSharedMemory:
 
     # store probe, srcram and mapped indices
     SYS_STATUS_NAME = "nn_sys_status_shm"
-    SYS_STATUS_SIZE = 6
+    SYS_STATUS_SIZE = 10
 
     # srcram
     srcram_shape = (7, 1024, 32)
@@ -57,10 +63,13 @@ class NNSharedMemory:
             self.status_shm.buf[:] = bytearray([x[1] for x in self.STATUS_SHM_FIELDS_INIT]) # initialize status shared memory
             self.disp_rbuf = shared_memory.ShareableList(name=self.DISP_RBUF_NAME, sequence=self.DISP_RBUF_INIT)
             self.disp_rbuf_time = shared_memory.ShareableList(name=self.DISP_RBUF_TIME_NAME, sequence=self.DISP_RBUF_TIME_INIT)
+            self.acc_rbuf = shared_memory.ShareableList(name=self.ACC_RBUF_NAME, sequence=self.ACC_RBUF_INIT)
             self.raw_rbuf = shared_memory.SharedMemory(name=self.RAW_RBUF_NAME, create=True, size=self.RAW_RBUF_SIZE)
             self.SYS_STATUS = shared_memory.SharedMemory(name=self.SYS_STATUS_NAME, create=True, size=self.SYS_STATUS_SIZE)
             self.plot_ml_idx = shared_memory.SharedMemory(name='plot_ml_idx', create=True, size=2)
             self.plot_ml_idx.buf[:2] = struct.pack('H', 0)
+            self.plot_imu_idx = shared_memory.SharedMemory(name='plot_imu_idx', create=True, size=2)
+            self.plot_imu_idx.buf[:2] = struct.pack('H', 255)  # Initialize to 255 for "None" selection
             self.plot_wavelength = shared_memory.SharedMemory(name='plot_wavelength', create=True, size=2)
             self.plot_wavelength.buf[:2] = struct.pack('H', 1)
             self.power_calib_level = shared_memory.SharedMemory(name='power_calib_level', create=True, size=2)
@@ -77,9 +86,11 @@ class NNSharedMemory:
             self.status_shm = shared_memory.SharedMemory(name=self.STATUS_SHM_NAME, create=False)
             self.disp_rbuf = shared_memory.ShareableList(name=self.DISP_RBUF_NAME)
             self.disp_rbuf_time = shared_memory.ShareableList(name=self.DISP_RBUF_TIME_NAME)
+            self.acc_rbuf = shared_memory.ShareableList(name=self.ACC_RBUF_NAME)
             self.raw_rbuf = shared_memory.SharedMemory(name=self.RAW_RBUF_NAME, create=False)
             self.SYS_STATUS = shared_memory.SharedMemory(name=self.SYS_STATUS_NAME, create=False)
             self.plot_ml_idx = shared_memory.SharedMemory(name='plot_ml_idx', create=False)
+            self.plot_imu_idx = shared_memory.SharedMemory(name='plot_imu_idx', create=False)
             self.plot_wavelength = shared_memory.SharedMemory(name='plot_wavelength', create=False)
             self.power_calib_level = shared_memory.SharedMemory(name='power_calib_level', create=False)
             self.srcram = shared_memory.SharedMemory(name='srcram', create=False)
@@ -87,16 +98,23 @@ class NNSharedMemory:
                 ml_sig_dtype = np.int16
                 ml_sig_values_size = ml_length*np.dtype(ml_sig_dtype).itemsize
                 n_poor_srcs_size = n_srcs*np.dtype(ml_sig_dtype).itemsize
-                n_poor_dets_size = n_dets*np.dtype(ml_sig_dtype).itemsize
+                print(type(n_dets))
+                print(n_dets)
+                n_poor_dets_size = n_dets * np.dtype(ml_sig_dtype).itemsize
+                print(n_poor_dets_size)
+                print(type(n_poor_dets_size))
                 self.ml_sig_values = shared_memory.SharedMemory(name='ml_sig_values', create=True, size=ml_sig_values_size)
                 self.n_poor_srcs = shared_memory.SharedMemory(name='n_poor_srcs', create=True,
                                                                 size=n_poor_srcs_size)
                 self.n_poor_dets = shared_memory.SharedMemory(name='n_poor_dets', create=True,
                                                                 size=n_poor_dets_size)
+                self.plot_display_info = shared_memory.SharedMemory(name='plot_display_info', create=True,
+                                                              size=6*np.dtype(ml_sig_dtype).itemsize)
             else:
                 self.ml_sig_values = shared_memory.SharedMemory(name='ml_sig_values', create=False)
                 self.n_poor_srcs = shared_memory.SharedMemory(name='n_poor_srcs', create=False)
                 self.n_poor_dets = shared_memory.SharedMemory(name='n_poor_dets', create=False)
+                self.plot_display_info = shared_memory.SharedMemory(name='plot_display_info', create=False)
             # self.acq_params = parameter_parser.ParameterParser()
 
     def getStatus(self, key='run'):
@@ -106,9 +124,11 @@ class NNSharedMemory:
         self.status_shm.close()
         self.disp_rbuf.shm.close()
         self.disp_rbuf_time.shm.close()
+        self.acc_rbuf.shm.close()
         self.raw_rbuf.close()
         self.SYS_STATUS.close()
         self.plot_ml_idx.close()
+        self.plot_imu_idx.close()
         self.plot_wavelength.close()
         self.power_calib_level.close()
         self.srcram.close()
@@ -120,9 +140,11 @@ class NNSharedMemory:
             self.status_shm.unlink()
             self.disp_rbuf.shm.unlink()
             self.disp_rbuf_time.shm.unlink()
+            self.acc_rbuf.shm.unlink()
             self.raw_rbuf.unlink()
             self.SYS_STATUS.unlink()
             self.plot_ml_idx.unlink()
+            self.plot_imu_idx.unlink()
             self.plot_wavelength.unlink()
             self.power_calib_level.unlink()
             self.srcram.unlink()

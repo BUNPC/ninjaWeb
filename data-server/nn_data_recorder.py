@@ -12,6 +12,7 @@ import numpy as np
 import nn_utils
 import struct
 import scipy.io
+import os
 import parameter_parser
 
 # ====  SPI recording loop  ====
@@ -22,12 +23,13 @@ def recorderLoop(acq_params):
     # acq_params = parameter_parser.ParameterParser()
     nn = NN24SystemClass.NNSystem(acq_params.srcram)
     nn.flush()
-    nn_gpios = nn_utils.NN_GPIOS()
+    # nn_gpios = nn_utils.NN_GPIOS()
     sm = nn_shared_memory.NNSharedMemory(main=False)
     loop_stats = nn_utils.DataLoopStats()
 
     N_STATES_PER_TRANSACT = 1
     N_BYTES_PER_TRANSACT = nn.N_BYTES_TO_READ_PER_STATE * N_STATES_PER_TRANSACT
+    print('N_BYTES_PER_TRANSACT===', N_BYTES_PER_TRANSACT)
     if N_BYTES_PER_TRANSACT > sm.RAW_RBUF_SLOT_SIZE:
         print(f"Error: too large N_BYTES_PER_TRANSACT = f{N_BYTES_PER_TRANSACT}")
         # raise
@@ -42,6 +44,7 @@ def recorderLoop(acq_params):
     sm.SYS_STATUS.buf[:4] = struct.pack("i", np.int32(nn.n_detb_active))
     sm.SYS_STATUS.buf[4] = int(nn.aux_active)
     sm.SYS_STATUS.buf[5] = int(nn.acc_active)
+    sm.SYS_STATUS.buf[6:] = struct.pack("i", np.int32(nn.n_imub_active))
     previous_time = time.time()
     while not sm.status_shm.buf[sm.STATUS_SHM_IDX['shutdown']]:
         run_event_curr = sm.status_shm.buf[sm.STATUS_SHM_IDX['run']]
@@ -63,11 +66,13 @@ def recorderLoop(acq_params):
                 # check that we have the correct start
                 while (buf[2+ishift]!=254 or buf[5+ishift]!=250) and (ishift+3)<N_BYTES_PER_TRANSACT:
                     ishift += 1
+                print('ishift=', ishift)
                 loop_stats.ishift_max = max(ishift, loop_stats.ishift_max)
                 if ishift > 0: # there was an error
                     buf = nn.spi.readbytes(2 + ishift) # flush bytes to realign
                     bytes_available = buf[0] + buf[1]*256 - ishift
                 else:
+                    print('before writing to bin file and length of the buffer ', len(buf))
                     fbin.write(bytearray(buf[2:]))
                     si = sm.status_shm.buf[sm.STATUS_SHM_IDX['raw_rbuf_wr_idx']]%sm.RAW_RBUF_SLOTS * sm.RAW_RBUF_SLOT_SIZE
                     se = si + N_BYTES_PER_TRANSACT
@@ -123,19 +128,33 @@ def recorderLoop(acq_params):
                 flog = open(fname_log, "w")
                 json_sidecar = get_json_struct()
                 json_sidecar = update_json_sidecar(json_sidecar, acq_params, nn)
-                # with open(filename_json, 'w') as f:
-                #     json.dump(json_sidecar, f, indent=4)
+                file_path = os.path.join('..', 'meas', 'tmp_runtime_data', 'statemap_additions.mat')
+                if os.path.exists(file_path):
+                    mat_data = scipy.io.loadmat(file_path, struct_as_record=False, squeeze_me=True)
+                    json_sidecar['devInfo']['dataLEDPowerCalibration'] = mat_data['dataLEDPowerCalibration']
+                    json_sidecar['devInfo']['optPowerLevel'] = mat_data['optPowerLevel']
+                    json_sidecar['devInfo']['srcPowerLowHigh'] = mat_data['srcPowerLowHigh']
+                    json_sidecar['devInfo']['dSig'] = mat_data['dSig']
+                    json_sidecar['devInfo']['srcModuleGroups'] = mat_data['srcModuleGroups']
+                    json_sidecar['stateIndices'] = mat_data['stateIndices']
                 scipy.io.savemat(filename_json, json_sidecar)
                 sm.status_shm.buf[sm.STATUS_SHM_IDX['update_statemap_file']] = True
             else:
                 calib_level = struct.unpack('H', sm.power_calib_level.buf[:2])[0]
+                fast_power_calib = sm.status_shm.buf[sm.STATUS_SHM_IDX['fast_power_calib']]
                 if calib_level == 0:
-                    fname_bin, fname_log, filename_json = nn_utils.getFileNames(is_calib=True, calib_level=calib_level)
+                    fname_bin, fname_log, filename_json = nn_utils.getFileNames(is_calib=True, calib_level=calib_level, fast__power_calib=fast_power_calib)
                 else:
-                    fname_bin = fname_bin.replace(f'LEDPowerCalibration_{calib_level-1:02d}',
-                                                  f'LEDPowerCalibration_{calib_level:02d}')
-                    fname_log = fname_log.replace(f'LEDPowerCalibration_{calib_level-1:02d}',
-                                                  f'LEDPowerCalibration_{calib_level:02d}')
+                    if fast_power_calib:
+                        fname_bin = fname_bin.replace(f'LEDPowerCalibration_fast{calib_level - 1:02d}',
+                                                      f'LEDPowerCalibration_fast{calib_level:02d}')
+                        fname_log = fname_log.replace(f'LEDPowerCalibration_fast{calib_level - 1:02d}',
+                                                      f'LEDPowerCalibration_fast{calib_level:02d}')
+                    else:
+                        fname_bin = fname_bin.replace(f'LEDPowerCalibration_{calib_level-1:02d}',
+                                                      f'LEDPowerCalibration_{calib_level:02d}')
+                        fname_log = fname_log.replace(f'LEDPowerCalibration_{calib_level-1:02d}',
+                                                      f'LEDPowerCalibration_{calib_level:02d}')
                 print(f"Opening {fname_bin}")
                 fbin = open(fname_bin, "wb")
                 flog = open(fname_log, "w")
@@ -147,7 +166,7 @@ def recorderLoop(acq_params):
                 print('srcram updated')
                 nn.flush() # test to see if that fixes the issue
             nn.startAcq()
-            nn_gpios.led_set('green', True)
+            # nn_gpios.led_set('green', True)
             last_report_time = time.perf_counter()
             sys_running = True
 
@@ -159,7 +178,7 @@ def recorderLoop(acq_params):
             flog.close()
 
             #nn_gpios.buzz.start(50)
-            nn_gpios.led_set('green', False)
+            # nn_gpios.led_set('green', False)
             loop_stats.reset_all()
 
             sys_running = False
@@ -177,7 +196,7 @@ def recorderLoop(acq_params):
         flog.close()
     sm.close()
     nn.spi.close()
-    nn_gpios.cleanup()
+    # nn_gpios.cleanup()
     print("\n{:,d} bytes received total.".format(loop_stats.n_bytes_rxd_total))
     print("Exiting.\n")
 
@@ -188,6 +207,7 @@ def get_json_struct():
         "acc_active": 0,
         "aux_active": 0,
         "N_DETECTOR_BOARDS": 0,
+        "N_IMU_BOARDS": 0,
         "stat": {"n_smp": 237.0, "accfs":0.0, "gyrofs":0.0},
         "dataLEDPowerCalibration": [],
         "optPowerLevel": [],
@@ -208,11 +228,12 @@ def update_json_sidecar(json_sidecar, acq_params, nn):
     json_sidecar['nSD'] = probe_data
     json_sidecar['stateMap'] = acq_params.srcram.astype(np.float64)
     json_sidecar['devInfo']['acc_active'] = np.float64(nn.acc_active)
-    if nn.acc_active:
+    if nn.acc_active or nn.n_imub_active > 0:
         json_sidecar['devInfo']['stat']['accfs'] = np.float64(nn.accfs)
         json_sidecar['devInfo']['stat']['gyrofs'] = np.float64(nn.gyrofs)
     json_sidecar['devInfo']['aux_active'] = np.float64(nn.aux_active)
     json_sidecar['devInfo']['N_DETECTOR_BOARDS'] = np.float64(nn.n_detb_active)
+    json_sidecar['devInfo']['N_IMU_BOARDS'] = np.float64(nn.n_imub_active)
     json_sidecar['devInfo']['stat']['n_smp'] = np.float64(nn.n_smp)
     return json_sidecar
 

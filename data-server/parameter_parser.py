@@ -90,6 +90,54 @@ class ParameterParser:
 
         return srcram
 
+    def create_srcram_for_all_levels(self, meas_list):
+
+        # Initialize srcram array
+        srcram = np.zeros((7, 1024, 32), dtype=np.uint16)
+        srcram[:, :, 20] = 1
+        srcram[:, :, 30] = 1  # using this bit as a hack for identifying source 0 when we look at 5 bits in mapToMeasurementList()
+
+        lstS = np.unique(meas_list[:, 0])
+
+        # loop over unique sources
+        # fill in odd states and leave even states as dark states
+        # alternate between two wavelengths for each state
+
+        # Initialize maxPower array
+        maxPower = np.round(np.logspace(3, np.log10(2 ** 16 - 1), 7)).astype(int)
+        # maxPower = np.insert(maxPower, 0, 0)
+
+        iState = 0
+
+        for iS in range(len(lstS)):
+            iSrcMod = int(np.ceil((lstS[iS] - 0.1) / 8)) - 1
+            iSrc = int((lstS[iS] - 1) % 8)
+
+            for iPower in range(0, 7):
+                srcram[iSrcMod, iState, :16] = mu.bitget(maxPower[iPower], range(0, 16))
+                srcram[iSrcMod, iState, 16:20] = mu.bitget(iSrc * 2, range(0, 4))
+                srcram[iSrcMod, iState, 20] = 0
+                srcram[iSrcMod, iState, 30] = 0
+                # if iPower == 0:
+                #     srcram[iSrcMod, iState, 20] = 1
+                iState = iState + 1
+
+            iState = iState + 1
+            for iPower in range(0, 7):
+                srcram[iSrcMod, iState, :16] = mu.bitget(maxPower[iPower], range(0, 16))
+                srcram[iSrcMod, iState, 16:20] = mu.bitget(iSrc * 2 + 1, range(0, 4))
+                srcram[iSrcMod, iState, 20] = 0
+                srcram[iSrcMod, iState, 30] = 0
+                # if iPower == 0:
+                #     srcram[iSrcMod, iState, 20] = 1
+                iState = iState + 1
+
+            iState = iState + 1
+
+        # Mark sequence end
+        srcram[:, (iState - 1):, 31] = 1
+        return srcram
+
     def map_to_measurementlist(self, srcram, meas_list, srcpower_low_high=None):
         """
         Function to map the state map (detector and sources) to standard measurement list

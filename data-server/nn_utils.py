@@ -6,7 +6,7 @@ import datetime
 # The raspberry pi will not have a correct system time if not connected to the internet,
 # thus creating filenames with timestamps does not make sense. Instead use an increasing
 # counter as the filename root.
-def getFileNames(is_calib = False, calib_level = 0):
+def getFileNames(is_calib = False, calib_level = 0, fast__power_calib = False):
     data_dir = os.path.join('..', 'meas', datetime.datetime.now().strftime('%y-%m-%d'))
     if not os.path.exists(data_dir):
         os.makedirs(data_dir)
@@ -19,7 +19,10 @@ def getFileNames(is_calib = False, calib_level = 0):
         calib_folder = os.path.join(data_dir, 'LEDPowerCalibration')
         if not os.path.exists(calib_folder):
             os.makedirs(calib_folder)
-        filename = f'LEDPowerCalibration_{calib_level:02d}_' + datetime.datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
+        if fast__power_calib:
+            filename = f'LEDPowerCalibration_fast{calib_level:02d}_' + datetime.datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
+        else:
+            filename = f'LEDPowerCalibration_{calib_level:02d}_' + datetime.datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
         filename_bin = os.path.join(calib_folder, filename + '.bin')
         filename_log = os.path.join(calib_folder, filename + '.log')
         filename_json = os.path.join(data_dir, filename + '_stateMap.mat')
