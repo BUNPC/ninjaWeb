@@ -18,18 +18,109 @@ from scipy.signal import welch
 import os
 import matplotlib.cm as cm
 import matplotlib.colors as mcolors
+import zipfile
+import io
+import tempfile
 
 from bokeh.layouts import column, row, Spacer, layout
-from bokeh.models import Button, ColumnDataSource, TextInput,  Div, Range1d, DataRange1d, RadioButtonGroup, CheckboxGroup, ToggleButtonGroup, CheckboxButtonGroup
+from bokeh.models import Button, ColumnDataSource, TextInput, Div, Range1d, DataRange1d, RadioButtonGroup, CheckboxGroup, ToggleButtonGroup, CheckboxButtonGroup, Select, LinearAxis
 from bokeh.plotting import figure, curdoc
 from bokeh.io import curdoc as curdoc2
 from bokeh.models import CustomJS
 from bokeh.palettes import Viridis256
+from tornado.web import RequestHandler
 import sys
 sys.path.append('../data-server')
 import nn_shared_memory
 
 import probe_plot, plot_probe_power_calib
+
+# HTTP Request Handlers for File Downloads
+class FileDownloadHandler(RequestHandler):
+    def get(self, date, filename):
+        """Download a specific file"""
+        try:
+            meas_path = "../meas"
+            file_path = os.path.join(meas_path, date, filename)
+            
+            # Security check - ensure file is within meas directory
+            if not os.path.abspath(file_path).startswith(os.path.abspath(meas_path)):
+                self.set_status(403)
+                self.write({"error": "Access denied"})
+                return
+            
+            if not os.path.exists(file_path):
+                self.set_status(404)
+                self.write({"error": "File not found"})
+                return
+            
+            # Get file size for Content-Length header
+            file_size = os.path.getsize(file_path)
+                
+            self.set_header('Content-Type', 'application/octet-stream')
+            self.set_header('Content-Disposition', f'attachment; filename="{filename}"')
+            self.set_header('Content-Length', str(file_size))
+            
+            # Stream file in chunks to handle large files
+            chunk_size = 64 * 1024  # 64KB chunks for better performance
+            with open(file_path, 'rb') as f:
+                while True:
+                    chunk = f.read(chunk_size)
+                    if not chunk:
+                        break
+                    self.write(chunk)
+                    self.flush()  # Force immediate sending to client
+                    
+        except Exception as e:
+            self.set_status(500)
+            self.write({"error": str(e)})
+
+class BulkDownloadHandler(RequestHandler):
+    def get(self, date):
+        """Download all files for a date as ZIP"""
+        try:
+            meas_path = "../meas"
+            date_path = os.path.join(meas_path, date)
+            
+            if not os.path.exists(date_path):
+                self.set_status(404)
+                self.write({"error": "Date folder not found"})
+                return
+                
+            self.set_header('Content-Type', 'application/zip')
+            self.set_header('Content-Disposition', f'attachment; filename="{date}.zip"')
+            # Note: We can't set Content-Length for streaming ZIP as size is unknown
+            
+            # Create a custom streaming ZIP writer
+            self._stream_zip_files(date_path)
+            
+        except Exception as e:
+            self.set_status(500)
+            self.write({"error": str(e)})
+    
+    def _stream_zip_files(self, date_path):
+        """Stream ZIP file contents without loading everything in memory"""        
+        # Create a temporary file for the ZIP
+        with tempfile.NamedTemporaryFile() as temp_zip:
+            # Write ZIP to temporary file first
+            with zipfile.ZipFile(temp_zip, 'w', zipfile.ZIP_DEFLATED, compresslevel=1) as zip_file:
+                # Walk through all files and subdirectories recursively
+                for root, dirs, files in os.walk(date_path):
+                    for filename in files:
+                        file_path = os.path.join(root, filename)
+                        # Create relative path for the ZIP archive
+                        relative_path = os.path.relpath(file_path, date_path)
+                        zip_file.write(file_path, relative_path)
+            
+            # Stream the completed ZIP file
+            temp_zip.seek(0)
+            chunk_size = 64 * 1024  # 64KB chunks
+            while True:
+                chunk = temp_zip.read(chunk_size)
+                if not chunk:
+                    break
+                self.write(chunk)
+                self.flush()  # Force immediate sending to client
 
 print("\n-----  NinjaNIRS 2024 byte bokeh server -- using NN24SystemClass -----\n")
 
@@ -46,11 +137,28 @@ print("\n-----  NinjaNIRS 2024 byte bokeh server -- using NN24SystemClass -----\
 initial_time_window = 10
 buffer_size = initial_time_window * 10
 source = ColumnDataSource(data=dict(x=np.zeros(buffer_size), y=np.zeros(buffer_size)))
+# Add accelerometer data source
+acc_source = ColumnDataSource(data=dict(x=np.zeros(buffer_size), acc_y=np.zeros(buffer_size)))
+
 # p = figure(width=1000, height=400, y_range=DataRange1d(), x_range=Range1d(0, 10)) # Initial x-range
-p = figure(width=1000, height=400, x_range=Range1d(0, 10)) # Initial x-range
+p = figure(width=1000, height=400, x_range=Range1d(0, 10), y_range=Range1d(-1, 1)) # Start with initial range, will be dynamic
 p.xaxis.axis_label = "Time [s]"
 p.yaxis.axis_label = "Voltage [V]"
-l = p.line(x='x', y='y', source=source, line_width=2)
+
+# Add primary line for voltage data
+l = p.line(x='x', y='y', source=source, line_width=2, color='blue', legend_label="Voltage")
+
+# Add secondary y-axis for accelerometer data with dynamic range
+p.extra_y_ranges = {"acc_range": Range1d(-1, 1)}  # Initial range, will be dynamic
+p.add_layout(LinearAxis(y_range_name="acc_range", axis_label="Accelerometer [g]"), 'right')
+
+# Add accelerometer line on secondary y-axis
+acc_line = p.line(x='x', y='acc_y', source=acc_source, line_width=2, color='red', 
+                  y_range_name="acc_range", legend_label="Accelerometer")
+
+# Configure legend
+p.legend.location = "top_left"
+p.legend.click_policy = "hide"
 
 doc = curdoc()
 
@@ -60,27 +168,61 @@ sm = nn_shared_memory.NNSharedMemory(main=False)
 # Variables to track previous state for transition detection in blocking_task
 prev_power_calib_status = False
 current_time_window = initial_time_window
-async def update(x, y):
-    # source.stream(dict(x=x, y=y), rollover=300)
-
+async def update(x, y, acc_y=None):
+    # Update voltage data source
     new_data = dict(x=x, y=y)
     source.stream(new_data, rollover=buffer_size)
-
-    # 2. Get the current x and y data from the source
-    all_x = np.array(source.data['x'])
-    all_y = np.array(source.data['y'])
+     
+    # Update accelerometer data source if provided
+    if acc_y is not None:
+        acc_data = dict(x=x, acc_y=acc_y)
+        acc_source.stream(acc_data, rollover=buffer_size)
 
     # Update the x-range to show the latest time window
     latest_time = x[-1] if x else 0
-    p.x_range.start = latest_time - current_time_window  # Show a 30-second window
+    p.x_range.start = latest_time - current_time_window
     p.x_range.end = latest_time
-
-    # visible_mask = (all_x >= p.x_range.start) & (all_x <= p.x_range.end)
-    # visible_y = all_y[visible_mask]
-    #
-    # y_min = np.min(visible_y)
-    # y_max = np.max(visible_y)
-    # y_padding = (y_max - y_min) * 0.1
+    
+    # Dynamic Y-axis scaling for voltage data (left axis)
+    all_x = np.array(source.data['x'])
+    all_y = np.array(source.data['y'])
+    
+    # Only consider data within the visible time window
+    visible_mask = (all_x >= p.x_range.start) & (all_x <= p.x_range.end)
+    if np.any(visible_mask):
+        visible_y = all_y[visible_mask]
+        # Remove NaN values for range calculation
+        visible_y = visible_y[~np.isnan(visible_y)]
+        
+        if len(visible_y) > 0:
+            y_min = np.min(visible_y)
+            y_max = np.max(visible_y)
+            y_padding = (y_max - y_min) * 0.1
+            if y_padding == 0:  # Handle case where all visible y values are the same
+                y_padding = 0.1
+            p.y_range.start = y_min - y_padding
+            p.y_range.end = y_max + y_padding
+    
+    # Dynamic Y-axis scaling for accelerometer data (right axis)
+    if acc_y is not None:
+        all_acc_x = np.array(acc_source.data['x'])
+        all_acc_y = np.array(acc_source.data['acc_y'])
+        
+        # Only consider accelerometer data within the visible time window
+        acc_visible_mask = (all_acc_x >= p.x_range.start) & (all_acc_x <= p.x_range.end)
+        if np.any(acc_visible_mask):
+            visible_acc_y = all_acc_y[acc_visible_mask]
+            # Remove NaN values for range calculation
+            visible_acc_y = visible_acc_y[~np.isnan(visible_acc_y)]
+            
+            if len(visible_acc_y) > 0:
+                acc_y_min = np.min(visible_acc_y)
+                acc_y_max = np.max(visible_acc_y)
+                acc_y_padding = (acc_y_max - acc_y_min) * 0.1
+                if acc_y_padding == 0:  # Handle case where all visible accelerometer values are the same
+                    acc_y_padding = 0.1
+                p.extra_y_ranges["acc_range"].start = acc_y_min - acc_y_padding
+                p.extra_y_ranges["acc_range"].end = acc_y_max + acc_y_padding
     # if y_padding == 0:  # Handle case where all visible y values are the same
     #     y_padding = 0.1  # Or some small fixed value
     # p.y_range.start = y_min - y_padding
@@ -276,11 +418,14 @@ def spatial_multiplexing_callback(attr, old, new):
     # print(f"Spatial Multiplexing: {'Enabled' if is_active else 'Disabled'}")
 
 def fast_calib_callback(attr, old, new):
-    pass
     # Update shared memory based on the checkbox state
-    # is_active = 0 in new
-    # sm.status_shm.buf[sm.STATUS_SHM_IDX['fast_calib_enabled']] = is_active
-    # print(f"Fast Power Calibration: {'Enabled' if is_active else 'Disabled'}")
+    pass
+    # if new:
+    #     sm.status_shm.buf[sm.STATUS_SHM_IDX['fast_power_calib']] = True
+    #     print('True - fast_power_calib')
+    # else:
+    #     sm.status_shm.buf[sm.STATUS_SHM_IDX['fast_power_calib']] = False
+    #     print('False - fast_power_calib')
 
 # def sds_range_callback(attr, old, new):
 #     print(f"SDS Range updated: {new}")
@@ -348,9 +493,11 @@ def blocking_task():
             if not sm.getStatus('sig_level_tuning'):
                 y = sm.disp_rbuf[sm.getStatus('disp_rbuf_rd_idx')%sm.DISP_RBUF_SIZE]
                 x = sm.disp_rbuf_time[sm.getStatus('disp_rbuf_rd_idx')%sm.DISP_RBUF_SIZE]
+                # Extract accelerometer data from the same index
+                acc_y = sm.acc_rbuf[sm.getStatus('disp_rbuf_rd_idx')%sm.DISP_RBUF_SIZE]
                 sm.status_shm.buf[sm.STATUS_SHM_IDX['disp_rbuf_rd_idx']] = (sm.status_shm.buf[sm.STATUS_SHM_IDX['disp_rbuf_rd_idx']] + 1) % sm.DISP_RBUF_SIZE
                 # x = x0/800
-                doc.add_next_tick_callback(partial(update, x=[x], y=[y]))
+                doc.add_next_tick_callback(partial(update, x=[x], y=[y], acc_y=[acc_y]))
                 x0 += 1
             else:
                 # get ml_sig_vales
@@ -363,9 +510,12 @@ def blocking_task():
                 # print('n_poor_srcs ~ ', n_poor_srcs)
                 shared_arr_n_poor_dets = np.ndarray(n_dets, dtype=np.int16, buffer=sm.n_poor_dets.buf)
                 n_poor_dets = np.copy(shared_arr_n_poor_dets)
+
+                shared_arr_plot_disp_info = np.ndarray(6, dtype=np.int16, buffer=sm.plot_display_info.buf)
+                plot_display_info = np.copy(shared_arr_plot_disp_info)
                 # print('n_poor_dets ~ ', n_poor_dets)
                 doc.add_next_tick_callback(partial(update_power_calib_plot_safe, power_calib_probe_panel, power_calib_graph.edge_renderer.data_source, power_calib_label_source, power_calib_node_source, ml_sig_values,
-                                                   n_poor_srcs, n_poor_dets, poor_snr_srcs_cds, poor_snr_dets_cds))
+                                                   n_poor_srcs, n_poor_dets, poor_snr_srcs_cds, poor_snr_dets_cds, plot_display_info))
                 time.sleep(0.5) # this gives time to update calibration part dynamically
         else:
             time.sleep(0.001)
@@ -419,7 +569,7 @@ def update_power_calib_plot(plot, edge_data_source, ml_sig_values):
     edge_data_source.trigger('data', edge_data_source.data, edge_data_source.data)
 
 
-def update_power_calib_plot_safe(plot, edge_data_source, label_data_source, node_data_source,  ml_sig_values, n_poor_srcs, n_poor_dets, poor_snr_srcs_cds, poor_snr_dets_cds):
+def update_power_calib_plot_safe(plot, edge_data_source, label_data_source, node_data_source,  ml_sig_values, n_poor_srcs, n_poor_dets, poor_snr_srcs_cds, poor_snr_dets_cds, plot_display_info):
     """
     Safely updates the visibility and color of edges based on ml_sig_values
     within the Bokeh server's event loop.
@@ -484,6 +634,19 @@ def update_power_calib_plot_safe(plot, edge_data_source, label_data_source, node
 
     node_data_source.data['alpha'] = new_node_alpha
     label_data_source.data['alpha'] = new_label_alpha
+
+    lsth = plot_display_info[0]
+    lsth1 = plot_display_info[1]
+    lsth2 = plot_display_info[2]
+    lstl = plot_display_info[3]
+    lstl1 = plot_display_info[4]
+    lstl2 = plot_display_info[5]
+
+    # Create the title string using an f-string
+    title_text = f"#Sat={lsth} ({lsth1}|{lsth2}) #Poor={lstl} ({lstl1}|{lstl2})"
+
+    # Set the plot title
+    plot.title.text = title_text
 
     # update nodes numbers in the label box
     update_poor_snr_figures(n_poor_srcs, n_poor_dets, poor_snr_srcs_cds, poor_snr_dets_cds)
@@ -594,6 +757,321 @@ time_window_input.on_change('value', time_window_callback)
 
 time_window_row = row(time_window_label, time_window_input, width=200, align="center")
 
+# Add Select dropdown for IMU selection
+imu_select = Select(title="Select IMU:", value="None", options=["None"] + [str(i) for i in range(1, 9)], width=200, align="center")
+
+def imu_select_callback(attr, old, new):
+    """Callback for IMU selection dropdown"""
+    try:
+        if new == "None":
+            imu_idx = 255  # Use 255 as a special value to indicate "None"/disabled
+        else:
+            imu_idx = int(new) - 1  # Convert to 0-based index (1-8 becomes 0-7)
+        
+        # Update the shared memory with the selected IMU index
+        sm.plot_imu_idx.buf[:2] = struct.pack('H', imu_idx)
+        print(f"IMU selection changed to: {new} (index: {imu_idx})")
+        
+    except Exception as e:
+        print(f"Error in IMU selection callback: {e}")
+
+imu_select.on_change('value', imu_select_callback)
+
+# Download section components
+download_date_select = Select(title="Select Date:", value="", options=[""], width=200, align="center")
+download_file_select = Select(title="Select File:", value="", options=[""], width=200, align="center")
+download_status_div = Div(text="<span style='color: blue;'>Click refresh to load available dates</span>", width=250, align='center')
+download_refresh_button = Button(label="Refresh Dates", width=200, align='center')
+download_file_button = Button(label="Download Selected File", width=200, align='center', disabled=True)
+download_all_button = Button(label="Download All Files (ZIP)", width=200, align='center', disabled=True)
+
+# Upload to SCC Server components
+upload_date_select = Select(title="Select Date to Upload:", value="", options=[""], width=200, align="center")
+upload_status_div = Div(text="<span style='color: blue;'>Select a date to upload to SCC server (requires SSH key setup)</span>", width=250, align='center')
+upload_scc_button = Button(label="Upload to SCC Server (SSH)", width=200, align='center', disabled=True)
+
+# Check internet connectivity to enable/disable upload button
+if is_connected_to_internet():
+    upload_scc_button.button_type = "primary"
+else:
+    upload_scc_button.disabled = True
+    upload_status_div.text = "<span style='color: red;'>No internet connection - rsync upload disabled</span>"
+
+# Add CustomJS callbacks directly to download buttons
+download_single_js = CustomJS(args=dict(date_select=download_date_select, file_select=download_file_select, status_div=download_status_div), code="""
+    const date = date_select.value;
+    const filename = file_select.value;
+    
+    if (date && filename) {
+        const download_url = `/api/download/${date}/${filename}`;
+        status_div.text = `<span style='color: green;'>Downloading ${filename}...</span>`;
+        window.open(download_url, '_blank');
+    } else {
+        status_div.text = `<span style='color: red;'>Please select both date and file</span>`;
+    }
+""")
+
+download_bulk_js = CustomJS(args=dict(date_select=download_date_select, status_div=download_status_div), code="""
+    const date = date_select.value;
+    
+    if (date) {
+        const download_url = `/api/bulk/${date}`;
+        status_div.text = `<span style='color: green;'>Preparing ZIP download for ${date}...</span>`;
+        window.open(download_url, '_blank');
+    } else {
+        status_div.text = `<span style='color: red;'>Please select a date</span>`;
+    }
+""")
+
+download_file_button.js_on_event('button_click', download_single_js)
+download_all_button.js_on_event('button_click', download_bulk_js)
+
+def refresh_dates_callback():
+    """Refresh the list of available date folders"""
+    try:
+        meas_path = "../meas"  # Path relative to bokeh-server/ (meas is at same level as bokeh-server)
+        
+        if not os.path.exists(meas_path):
+            download_status_div.text = "<span style='color: red;'>Meas folder not found</span>"
+            download_date_select.options = [""]
+            upload_date_select.options = [""]
+            return
+            
+        # Get all directories in meas folder
+        date_folders = []
+        for item in os.listdir(meas_path):
+            item_path = os.path.join(meas_path, item)
+            if os.path.isdir(item_path):
+                date_folders.append(item)
+        
+        # Sort dates in reverse order (newest first)
+        date_folders.sort(reverse=True)
+        
+        if date_folders:
+            download_date_select.options = [""] + date_folders
+            upload_date_select.options = [""] + date_folders
+            download_status_div.text = f"<span style='color: green;'>Found {len(date_folders)} date folders</span>"
+            if is_connected_to_internet():
+                upload_status_div.text = f"<span style='color: green;'>Found {len(date_folders)} date folders - Select one to upload</span>"
+            else:
+                upload_status_div.text = "<span style='color: red;'>No internet connection - Upload disabled</span>"
+        else:
+            download_date_select.options = [""]
+            upload_date_select.options = [""]
+            download_status_div.text = "<span style='color: orange;'>No date folders found in meas directory</span>"
+            upload_status_div.text = "<span style='color: orange;'>No date folders found</span>"
+            
+    except Exception as e:
+        download_status_div.text = f"<span style='color: red;'>Error: {str(e)}</span>"
+        download_date_select.options = [""]
+        upload_date_select.options = [""]
+
+def download_date_callback(attr, old, new):
+    """Callback when a date is selected"""
+    if new:
+        try:
+            meas_path = "../meas"
+            date_path = os.path.join(meas_path, new)
+            
+            if os.path.exists(date_path):
+                # Get all files in the selected date folder
+                files = []
+                for item in os.listdir(date_path):
+                    item_path = os.path.join(date_path, item)
+                    if os.path.isfile(item_path):
+                        files.append(item)
+                
+                if files:
+                    files.sort()  # Sort files alphabetically
+                    download_file_select.options = [""] + files
+                    download_status_div.text = f"<span style='color: green;'>Found {len(files)} files in {new}</span>"
+                    download_all_button.disabled = False  # Enable bulk download
+                else:
+                    download_file_select.options = [""]
+                    download_status_div.text = f"<span style='color: orange;'>No files found in {new}</span>"
+                    download_all_button.disabled = True
+            else:
+                download_file_select.options = [""]
+                download_status_div.text = f"<span style='color: red;'>Date folder {new} not found</span>"
+                download_all_button.disabled = True
+                
+        except Exception as e:
+            download_file_select.options = [""]
+            download_status_div.text = f"<span style='color: red;'>Error listing files: {str(e)}</span>"
+            download_all_button.disabled = True
+    else:
+        download_file_select.options = [""]
+        download_status_div.text = "<span style='color: blue;'>No date selected</span>"
+        download_file_button.disabled = True
+        download_all_button.disabled = True
+
+def download_file_callback(attr, old, new):
+    """Callback when a file is selected"""
+    if new and download_date_select.value:
+        download_file_button.disabled = False
+        download_status_div.text = f"<span style='color: blue;'>Ready to download: {new}</span>"
+    else:
+        download_file_button.disabled = True
+        if download_date_select.value:
+            download_status_div.text = f"<span style='color: blue;'>Select a file to download</span>"
+
+download_refresh_button.on_click(refresh_dates_callback)
+download_date_select.on_change('value', download_date_callback)
+download_file_select.on_change('value', download_file_callback)
+
+# Upload to SCC Server functionality
+def upload_scc_callback():
+    """Upload selected date folder to SCC server using rsync"""
+    selected_date = upload_date_select.value
+    if not selected_date:
+        upload_status_div.text = "<span style='color: red;'>Please select a date to upload</span>"
+        return
+    
+    if not is_connected_to_internet():
+        upload_status_div.text = "<span style='color: red;'>No internet connection available</span>"
+        return
+    
+    try:
+        upload_status_div.text = f"<span style='color: orange;'>Uploading {selected_date} to SCC server...</span>"
+        
+        import threading
+        import subprocess
+        import re
+        
+        def upload_thread():
+            try:
+                # SCC Server connection details
+                hostname = "scc1.bu.edu"
+                username = "skura"
+                remote_path = "/projectnb/nphfnirs/ninjaNIRSAutoUpload"
+                
+                # Local path to upload
+                local_path = os.path.join("../meas", selected_date)
+                
+                # Check if rsync is available
+                try:
+                    subprocess.run(['rsync', '--version'], 
+                                 capture_output=True, check=True)
+                except (subprocess.CalledProcessError, FileNotFoundError):
+                    doc.add_next_tick_callback(lambda: setattr(upload_status_div, 'text', 
+                        "<span style='color: red;'>rsync not available. Please install rsync.</span>"))
+                    return
+
+                # Use rsync with SSH key authentication
+                doc.add_next_tick_callback(lambda: setattr(upload_status_div, 'text', 
+                    f"<span style='color: orange;'>Using rsync to upload {selected_date}...</span>"))
+                
+                # Build rsync command
+                cmd = [
+                    'rsync', 
+                    '-avz',           # archive, verbose, compress
+                    '--progress',     # show progress
+                    '--stats',        # show statistics
+                    '--exclude=*.tmp', # exclude temporary files
+                    '--exclude=.*',   # exclude hidden files
+                    f'{local_path}/', # source (trailing slash important!)
+                    f'{username}@{hostname}:{remote_path}/{selected_date}/'
+                ]
+                
+                # Run rsync with real-time output capture
+                process = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    universal_newlines=True
+                )
+                
+                transferred_files = 0
+                for line in iter(process.stdout.readline, ''):
+                    line = line.strip()
+                    if line:
+                        # Parse progress from rsync output
+                        if line.endswith('/') or '/' not in line:
+                            # File transfer line
+                            transferred_files += 1
+                            if transferred_files % 10 == 0:  # Update every 10 files
+                                doc.add_next_tick_callback(lambda: setattr(upload_status_div, 'text', 
+                                    f"<span style='color: orange;'>Transferred {transferred_files} files...</span>"))
+                        elif 'total size is' in line:
+                            # Final statistics line
+                            size_match = re.search(r'total size is ([\d,]+)', line)
+                            if size_match:
+                                total_size = size_match.group(1)
+                                doc.add_next_tick_callback(lambda: setattr(upload_status_div, 'text', 
+                                    f"<span style='color: orange;'>Transfer complete. Total size: {total_size} bytes</span>"))
+                
+                process.wait()
+                
+                if process.returncode == 0:
+                    doc.add_next_tick_callback(lambda: setattr(upload_status_div, 'text', 
+                        f"<span style='color: green;'>Successfully uploaded {selected_date} via rsync ({transferred_files} files)</span>"))
+                else:
+                    doc.add_next_tick_callback(lambda: setattr(upload_status_div, 'text', 
+                        f"<span style='color: red;'>rsync failed with exit code {process.returncode}. Check SSH key setup.</span>"))
+                
+            except Exception as e:
+                # Update status on error
+                doc.add_next_tick_callback(lambda: setattr(upload_status_div, 'text', 
+                    f"<span style='color: red;'>Upload failed: {str(e)}</span>"))
+        
+        # Run upload in separate thread to avoid blocking UI
+        thread = threading.Thread(target=upload_thread)
+        thread.daemon = True
+        thread.start()
+        
+    except Exception as e:
+        upload_status_div.text = f"<span style='color: red;'>Upload error: {str(e)}</span>"
+
+def upload_date_callback(attr, old, new):
+    """Callback when a date is selected for upload"""
+    if new and is_connected_to_internet():
+        upload_scc_button.disabled = False
+        upload_status_div.text = f"<span style='color: blue;'>Ready to upload {new} to SCC server</span>"
+    else:
+        upload_scc_button.disabled = True
+        if not is_connected_to_internet():
+            upload_status_div.text = "<span style='color: red;'>No internet connection</span>"
+        else:
+            upload_status_div.text = "<span style='color: blue;'>Select a date to upload</span>"
+
+def refresh_upload_dates_callback():
+    """Refresh the list of available date folders for upload"""
+    try:
+        meas_path = "../meas"
+        
+        if not os.path.exists(meas_path):
+            upload_status_div.text = "<span style='color: red;'>Meas folder not found</span>"
+            upload_date_select.options = [""]
+            return
+            
+        # Get all directories in meas folder
+        date_folders = []
+        for item in os.listdir(meas_path):
+            item_path = os.path.join(meas_path, item)
+            if os.path.isdir(item_path):
+                date_folders.append(item)
+        
+        # Sort dates in reverse order (newest first)
+        date_folders.sort(reverse=True)
+        
+        if date_folders:
+            upload_date_select.options = [""] + date_folders
+            if is_connected_to_internet():
+                upload_status_div.text = f"<span style='color: green;'>Found {len(date_folders)} date folders - Select one to upload</span>"
+            else:
+                upload_status_div.text = "<span style='color: red;'>No internet connection - Upload disabled</span>"
+        else:
+            upload_date_select.options = [""]
+            upload_status_div.text = "<span style='color: orange;'>No date folders found</span>"
+            
+    except Exception as e:
+        upload_status_div.text = f"<span style='color: red;'>Error: {str(e)}</span>"
+        upload_date_select.options = [""]
+
+# Connect upload callbacks
+upload_scc_button.on_click(upload_scc_callback)
+upload_date_select.on_change('value', upload_date_callback)
 
 power_calib_status_div = Div(text="<span style='color: red;'> </span>", width=250, align='center')
 
@@ -678,6 +1156,7 @@ button_panel = column(
     wavelength_radio_button_group,
     delta_od_checkbox,
     time_window_row,
+    imu_select,
     Spacer(width=500) # Keep the original spacer for alignment
 )
 button_signal_level = Button(label="Signal level adjustment", width=200, align='center', disabled=True)
@@ -692,10 +1171,15 @@ spacer_top = Spacer(sizing_mode='stretch_height')
 spacer_bottom = Spacer(sizing_mode='stretch_height')
 
 # Accelerometer Status
-if sm.SYS_STATUS.buf[5]:
-    accel_status_div = Div(text="<span style='color: green;'>Accelerometer Status: Connected </span>", width=200, align='center') # Initial status, will be updated
+if sm.SYS_STATUS.buf[5] and sm.SYS_STATUS.buf[6]:
+    accel_status_div = Div(text="<span style='color: green;'>Acc:Connected IMU:Connected </span>", width=200, align='center') # Initial status, will be updated
+elif sm.SYS_STATUS.buf[5]:
+    accel_status_div = Div(text="<span style='color: red;'>Acc:Connected IMU:Not connected </span>", width=200, align='center') # Initial status, will be updated
+elif sm.SYS_STATUS.buf[6]:
+    accel_status_div = Div(text="<span style='color: green;'>Acc:Not Connected IMU:Connected </span>", width=200,
+                           align='center')  # Initial status, will be updated
 else:
-    accel_status_div = Div(text="<span style='color: red;'>Accelerometer Status: Not Connected </span>", width=200, align='center') # Initial status, will be updated
+    accel_status_div = Div(text="<span style='color: red;'>Acc:Not Connected IMU:Not connected </span>", width=200, align='center') # Initial status, will be updated
 
 # Checkboxes for Calibration Options
 spatial_multiplexing_checkbox = CheckboxGroup(labels=["Spatial Multiplexing"], active=[0], width=200, align='center') # active=[] means unchecked
@@ -760,11 +1244,46 @@ power_calib_top_panel = row(power_calib_probe_panel, power_calib_right_top_panel
 
 power_calib_panel = column(power_calib_top_panel, power_calib_bottom_panel)
 
+# Create a dedicated download panel
+download_panel = column(
+    Spacer(height=20),
+    Div(text="<b>Data Download & Upload</b>", width=600, align='center'),
+    Spacer(height=10),
+    row(
+        # Download section
+        column(
+            Div(text="<b>Download</b>", width=200, align='center'),
+            download_refresh_button,
+            download_date_select,
+            download_file_select,
+            download_file_button,
+            download_all_button,
+            download_status_div,
+            width=200,
+            align='center'
+        ),
+        Spacer(width=50),
+        # Upload section
+        column(
+            Div(text="<b>Upload to SCC Server</b>", width=200, align='center'),
+            upload_date_select,
+            upload_scc_button,
+            upload_status_div,
+            width=200,
+            align='center'
+        ),
+        align='center'
+    ),
+    Spacer(height=20),
+    align='center'
+)
+
 grid_panel = layout(
         children=[
             [button_panel, probe_plot_panel],
             [p],
-            [power_calib_panel]
+            [power_calib_panel],
+            [download_panel]
         ],
         align='center'
         #sizing_mode='fixed',
@@ -783,4 +1302,7 @@ doc.add_root(outer_layout)
 # doc.add_root(column(row(column(button_run, button_stop, align='center'), probe_plot_panel, align='center'), p, align='center'))
 thread = Thread(target=blocking_task)
 thread.start()
+
+# Note: Custom HTTP routes are configured separately for bokeh serve command
+# See server_config.py for route configuration
 

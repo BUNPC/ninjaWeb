@@ -122,15 +122,9 @@ def parserLoop(queue):
                         # data_ml_mean = np.nanmean(data_ml, axis=0, keepdims=True)
                         data_ml_mean = data_ml[-1:,:]
                         data_ml_mean = np.nan_to_num(data_ml_mean, nan=0.1)
-                        print('data_ml_mean-shape', data_ml_mean.shape)
-                        print('data_ml-shape', data_ml.shape)
                     else:
                         non_nan_mask = ~np.isnan(data_ml)
-                        print('non_nan_mask-shape',non_nan_mask.shape)
-                        print('data_ml_mean-shape', data_ml_mean.shape)
-                        print('data_ml-shape', data_ml.shape)
-                        data_ml_mean[non_nan_mask] = 0.8*data_ml_mean[non_nan_mask]+0.2*data_ml[non_nan_mask]
-                        # data_ml_mean[non_nan_mask] = (n_samples*data_ml_mean[non_nan_mask]+data_ml[non_nan_mask])/(n_samples+1)
+                        data_ml_mean[non_nan_mask] = 0.98*data_ml_mean[non_nan_mask]+0.02*data_ml[non_nan_mask]
                     n_samples = n_samples+1
                     if selected_wavelenth == 2:
                         ml_idx = ml_idx+ml_length
@@ -140,9 +134,10 @@ def parserLoop(queue):
                     print('sig_mean', sig_mean)
                     if sm.getStatus('delta_OD'):
                         sig = -np.log(sig_val/sig_mean)
+                        sig_value = sig.item()
                     else:
-                        sig = -np.log(sig_val)
-                    sm.disp_rbuf[si] = sig.item()
+                        sig_value = sig_val
+                    sm.disp_rbuf[si] = sig_value
                     sm.acc_rbuf[si] = acc_val
                     if np.isnan(sm.disp_rbuf_time[si-1]):
                         sm.disp_rbuf_time[si] = 0

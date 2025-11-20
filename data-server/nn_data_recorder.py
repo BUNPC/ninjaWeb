@@ -66,14 +66,19 @@ def recorderLoop(acq_params):
                 # check that we have the correct start
                 while (buf[2+ishift]!=254 or buf[5+ishift]!=250) and (ishift+3)<N_BYTES_PER_TRANSACT:
                     ishift += 1
-                print('ishift=', ishift)
                 loop_stats.ishift_max = max(ishift, loop_stats.ishift_max)
                 if ishift > 0: # there was an error
                     buf = nn.spi.readbytes(2 + ishift) # flush bytes to realign
                     bytes_available = buf[0] + buf[1]*256 - ishift
                 else:
-                    print('before writing to bin file and length of the buffer ', len(buf))
-                    fbin.write(bytearray(buf[2:]))
+                    # Check if signal level tuning is active
+                    sig_level_tuning = sm.status_shm.buf[sm.STATUS_SHM_IDX['sig_level_tuning']]
+                    
+                    # Only write to file if not in signal level tuning mode
+                    if not sig_level_tuning:
+                        fbin.write(bytearray(buf[2:]))
+                    
+                    # Always update shared memory buffer regardless of tuning mode
                     si = sm.status_shm.buf[sm.STATUS_SHM_IDX['raw_rbuf_wr_idx']]%sm.RAW_RBUF_SLOTS * sm.RAW_RBUF_SLOT_SIZE
                     se = si + N_BYTES_PER_TRANSACT
                     sm.raw_rbuf.buf[si:se] = bytearray(buf[2:])
@@ -95,7 +100,10 @@ def recorderLoop(acq_params):
                 loop_stats.n_bytes_rxd_total += loop_stats.n_bytes_rxd
                 # data_queue.put(aux_val)
                 print(str(loop_stats))
-                flog.write(str(loop_stats) + "\n")
+                # Only write to log file if not in signal level tuning mode
+                sig_level_tuning = sm.status_shm.buf[sm.STATUS_SHM_IDX['sig_level_tuning']]
+                if not sig_level_tuning:
+                    flog.write(str(loop_stats) + "\n")
                 last_report_time = time.perf_counter()
                 loop_stats.reset_loop()
 
@@ -120,51 +128,58 @@ def recorderLoop(acq_params):
 
         # system just started running
         if run_event_last==0 and run_event_curr==1:
-            # Open binary and logging files
-            if not sm.status_shm.buf[sm.STATUS_SHM_IDX['power_calib']]:
-                fname_bin, fname_log, filename_json = nn_utils.getFileNames()
-                print(f"Opening {fname_bin}")
-                fbin = open(fname_bin, "wb")
-                flog = open(fname_log, "w")
-                json_sidecar = get_json_struct()
-                json_sidecar = update_json_sidecar(json_sidecar, acq_params, nn)
-                file_path = os.path.join('..', 'meas', 'tmp_runtime_data', 'statemap_additions.mat')
-                if os.path.exists(file_path):
-                    mat_data = scipy.io.loadmat(file_path, struct_as_record=False, squeeze_me=True)
-                    json_sidecar['devInfo']['dataLEDPowerCalibration'] = mat_data['dataLEDPowerCalibration']
-                    json_sidecar['devInfo']['optPowerLevel'] = mat_data['optPowerLevel']
-                    json_sidecar['devInfo']['srcPowerLowHigh'] = mat_data['srcPowerLowHigh']
-                    json_sidecar['devInfo']['dSig'] = mat_data['dSig']
-                    json_sidecar['devInfo']['srcModuleGroups'] = mat_data['srcModuleGroups']
-                    json_sidecar['stateIndices'] = mat_data['stateIndices']
-                scipy.io.savemat(filename_json, json_sidecar)
-                sm.status_shm.buf[sm.STATUS_SHM_IDX['update_statemap_file']] = True
-            else:
-                calib_level = struct.unpack('H', sm.power_calib_level.buf[:2])[0]
-                fast_power_calib = sm.status_shm.buf[sm.STATUS_SHM_IDX['fast_power_calib']]
-                if calib_level == 0:
-                    fname_bin, fname_log, filename_json = nn_utils.getFileNames(is_calib=True, calib_level=calib_level, fast__power_calib=fast_power_calib)
+            # Check if signal level tuning is active
+            sig_level_tuning = sm.status_shm.buf[sm.STATUS_SHM_IDX['sig_level_tuning']]
+            
+            if not sig_level_tuning:
+                # Open binary and logging files only if not in signal level tuning mode
+                if not sm.status_shm.buf[sm.STATUS_SHM_IDX['power_calib']]:
+                    fname_bin, fname_log, filename_json = nn_utils.getFileNames()
+                    print(f"Opening {fname_bin}")
+                    fbin = open(fname_bin, "wb")
+                    flog = open(fname_log, "w")
+                    json_sidecar = get_json_struct()
+                    json_sidecar = update_json_sidecar(json_sidecar, acq_params, nn)
+                    file_path = os.path.join('..', 'meas', 'tmp_runtime_data', 'statemap_additions.mat')
+                    if os.path.exists(file_path):
+                        mat_data = scipy.io.loadmat(file_path, struct_as_record=False, squeeze_me=True)
+                        json_sidecar['devInfo']['dataLEDPowerCalibration'] = mat_data['dataLEDPowerCalibration']
+                        json_sidecar['devInfo']['optPowerLevel'] = mat_data['optPowerLevel']
+                        json_sidecar['devInfo']['srcPowerLowHigh'] = mat_data['srcPowerLowHigh']
+                        json_sidecar['devInfo']['dSig'] = mat_data['dSig']
+                        json_sidecar['devInfo']['srcModuleGroups'] = mat_data['srcModuleGroups']
+                        json_sidecar['stateIndices'] = mat_data['stateIndices']
+                    scipy.io.savemat(filename_json, json_sidecar)
+                    sm.status_shm.buf[sm.STATUS_SHM_IDX['update_statemap_file']] = True
                 else:
-                    if fast_power_calib:
-                        fname_bin = fname_bin.replace(f'LEDPowerCalibration_fast{calib_level - 1:02d}',
-                                                      f'LEDPowerCalibration_fast{calib_level:02d}')
-                        fname_log = fname_log.replace(f'LEDPowerCalibration_fast{calib_level - 1:02d}',
-                                                      f'LEDPowerCalibration_fast{calib_level:02d}')
+                    calib_level = struct.unpack('H', sm.power_calib_level.buf[:2])[0]
+                    fast_power_calib = sm.status_shm.buf[sm.STATUS_SHM_IDX['fast_power_calib']]
+                    if calib_level == 0:
+                        fname_bin, fname_log, filename_json = nn_utils.getFileNames(is_calib=True, calib_level=calib_level, fast__power_calib=fast_power_calib)
                     else:
-                        fname_bin = fname_bin.replace(f'LEDPowerCalibration_{calib_level-1:02d}',
-                                                      f'LEDPowerCalibration_{calib_level:02d}')
-                        fname_log = fname_log.replace(f'LEDPowerCalibration_{calib_level-1:02d}',
-                                                      f'LEDPowerCalibration_{calib_level:02d}')
-                print(f"Opening {fname_bin}")
-                fbin = open(fname_bin, "wb")
-                flog = open(fname_log, "w")
-                # update srcram
-                shared_arr_loaded = np.ndarray((7, 1024, 32), dtype=np.uint16, buffer=sm.srcram.buf)
-                acq_params.srcram = np.copy(shared_arr_loaded)
-                print('power calib - before updating source ram')
-                nn.updateSrcRAM(acq_params.srcram, True)
-                print('srcram updated')
-                nn.flush() # test to see if that fixes the issue
+                        if fast_power_calib:
+                            fname_bin = fname_bin.replace(f'LEDPowerCalibration_fast{calib_level - 1:02d}',
+                                                          f'LEDPowerCalibration_fast{calib_level:02d}')
+                            fname_log = fname_log.replace(f'LEDPowerCalibration_fast{calib_level - 1:02d}',
+                                                          f'LEDPowerCalibration_fast{calib_level:02d}')
+                        else:
+                            fname_bin = fname_bin.replace(f'LEDPowerCalibration_{calib_level-1:02d}',
+                                                          f'LEDPowerCalibration_{calib_level:02d}')
+                            fname_log = fname_log.replace(f'LEDPowerCalibration_{calib_level-1:02d}',
+                                                          f'LEDPowerCalibration_{calib_level:02d}')
+                    print(f"Opening {fname_bin}")
+                    fbin = open(fname_bin, "wb")
+                    flog = open(fname_log, "w")
+                    # update srcram
+                    shared_arr_loaded = np.ndarray((7, 1024, 32), dtype=np.uint16, buffer=sm.srcram.buf)
+                    acq_params.srcram = np.copy(shared_arr_loaded)
+                    print('power calib - before updating source ram')
+                    nn.updateSrcRAM(acq_params.srcram, True)
+                    print('srcram updated')
+                    nn.flush() # test to see if that fixes the issue
+            else:
+                print("Signal level tuning mode - no files will be created")
+            
             nn.startAcq()
             # nn_gpios.led_set('green', True)
             last_report_time = time.perf_counter()
@@ -174,8 +189,11 @@ def recorderLoop(acq_params):
         if run_event_last==1 and run_event_curr==0:
             print('System just stopped running-2')
             nn.stopAcq()
-            fbin.close()
-            flog.close()
+            # Only close files if they were opened (not in signal level tuning mode)
+            if 'fbin' in locals():
+                fbin.close()
+            if 'flog' in locals():
+                flog.close()
 
             #nn_gpios.buzz.start(50)
             # nn_gpios.led_set('green', False)
@@ -213,7 +231,8 @@ def get_json_struct():
         "optPowerLevel": [],
         "srcPowerLowHigh": [],
         "dSig": [],
-        "srcModuleGroups": []
+        "srcModuleGroups": [],
+        "thresholds": [-45.7625, -2.2407]
     }
     json_sidecar = {
         "devInfo": devInfo,
