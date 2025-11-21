@@ -1163,9 +1163,30 @@ button_signal_level = Button(label="Signal level adjustment", width=200, align='
 button_run_power_calib = Button(label="Power Calibration", width=200, align='center', disabled=True)
 button_return = Button(label="Return", width=200, align='center', disabled=True)
 
+# Power calibration level input (0-7)
+power_calib_level_input = TextInput(title="Power Level (0-7):", value="0", width=200, align='center')
+
+def power_calib_level_callback(attr, old, new):
+    """Update shared memory when power calibration level changes."""
+    try:
+        level = int(new)
+        if 0 <= level <= 7:
+            # Update shared memory with the new power calibration level
+            sm.power_calib_level.buf[:2] = struct.pack('H', level)
+            power_calib_status_div.text = f"<span style='color: blue;'>Power level set to {level}</span>"
+        else:
+            # Invalid range, revert to previous value
+            power_calib_level_input.value = old
+            power_calib_status_div.text = "<span style='color: red;'>Power level must be 0-7</span>"
+    except ValueError:
+        # Not a valid integer, revert to previous value
+        power_calib_level_input.value = old
+        power_calib_status_div.text = "<span style='color: red;'>Power level must be a number</span>"
+
 button_signal_level.on_event('button_click', button_signal_level_callback)
 button_run_power_calib.on_event('button_click', button_run_power_calib_callback)
 button_return.on_event('button_click', button_return_callback)
+power_calib_level_input.on_change('value', power_calib_level_callback)
 
 spacer_top = Spacer(sizing_mode='stretch_height')
 spacer_bottom = Spacer(sizing_mode='stretch_height')
@@ -1211,6 +1232,7 @@ power_calib_probe_panel, power_calib_graph, power_calib_labels, power_calib_labe
 # power_calib_button_panel1 = figure( width=250, height=250)
 power_calib_button_panel1 = column(spacer_top,
                                    button_signal_level,
+                                   power_calib_level_input,
                                    button_run_power_calib,
                                    button_return,
                                    Spacer(height=20),
