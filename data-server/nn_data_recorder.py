@@ -74,8 +74,8 @@ def recorderLoop(acq_params):
                     # Check if signal level tuning is active
                     sig_level_tuning = sm.status_shm.buf[sm.STATUS_SHM_IDX['sig_level_tuning']]
                     
-                    # Only write to file if not in signal level tuning mode
-                    if not sig_level_tuning:
+                    # Only write to file if not in signal level tuning mode and file is open
+                    if not sig_level_tuning and 'fbin' in locals() and not fbin.closed:
                         fbin.write(bytearray(buf[2:]))
                     
                     # Always update shared memory buffer regardless of tuning mode
@@ -100,9 +100,9 @@ def recorderLoop(acq_params):
                 loop_stats.n_bytes_rxd_total += loop_stats.n_bytes_rxd
                 # data_queue.put(aux_val)
                 print(str(loop_stats))
-                # Only write to log file if not in signal level tuning mode
+                # Only write to log file if not in signal level tuning mode and file is open
                 sig_level_tuning = sm.status_shm.buf[sm.STATUS_SHM_IDX['sig_level_tuning']]
-                if not sig_level_tuning:
+                if not sig_level_tuning and 'flog' in locals() and not flog.closed:
                     flog.write(str(loop_stats) + "\n")
                 last_report_time = time.perf_counter()
                 loop_stats.reset_loop()

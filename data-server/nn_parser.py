@@ -73,7 +73,6 @@ def parserLoop(queue):
                     # imu_data can be None if no IMU boards are present or data not available
                     if imu_data is None:
                         # No IMU available — set accelerometer value to NaN and skip IMU processing
-                        print('imu_data: None')
                         acc_val = float('nan')
                     else:
                         # Safe print of a representative IMU value (guard against exceptions)
@@ -112,7 +111,7 @@ def parserLoop(queue):
                     current_time = time.time()
                     elapsed_time = time.time()-previous_time
                     previous_time = current_time
-                    print(f"Elapsed time after parsing data: {elapsed_time:.4f} seconds")
+                    # print(f"Elapsed time after parsing data: {elapsed_time:.4f} seconds")
                     # example parse of aux
                     aux_val = float(sum([buf[5+ib]*256**ib for ib in range(3)]) * 3.3/(237)/4095)
                     si = sm.status_shm.buf[sm.STATUS_SHM_IDX['disp_rbuf_wr_idx']]
@@ -130,8 +129,6 @@ def parserLoop(queue):
                         ml_idx = ml_idx+ml_length
                     sig_val = float(data_ml[:,ml_idx][0])
                     sig_mean = float(data_ml_mean[:,ml_idx][0])
-                    print('sig_val', sig_val)
-                    print('sig_mean', sig_mean)
                     if sm.getStatus('delta_OD'):
                         sig = -np.log(sig_val/sig_mean)
                         sig_value = sig.item()
@@ -202,7 +199,6 @@ def parserLoop(queue):
                 sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = True
                 raw_bytes_temp = get_n_frames(sm, acq_params, packet_length, n_states, 1)
                 raw_bytes_packet = get_n_frames(sm, acq_params, packet_length, n_states, 4)
-                print('raw_bytes_packet', raw_bytes_packet[0], raw_bytes_packet[1])
                 sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = False
                 n_detb_active = struct.unpack("i", sm.SYS_STATUS.buf[:4])[0]
                 n_imu_boards = struct.unpack("i", sm.SYS_STATUS.buf[6:])[0]
@@ -228,7 +224,6 @@ def parserLoop(queue):
                 sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = True
                 raw_bytes_temp = get_n_frames(sm, acq_params, packet_length, n_states, 1)
                 raw_bytes_packet = get_n_frames(sm, acq_params, packet_length, n_states, 4)
-                print('raw_bytes_packet', raw_bytes_packet[0], raw_bytes_packet[1])
                 sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = False
                 n_detb_active = struct.unpack("i", sm.SYS_STATUS.buf[:4])[0]
                 n_imu_boards = struct.unpack("i", sm.SYS_STATUS.buf[6:])[0]
@@ -266,7 +261,6 @@ def parserLoop(queue):
                     sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = True
                     raw_bytes_temp = get_n_frames(sm, acq_params, packet_length, n_states, 1)
                     raw_bytes_packet = get_n_frames(sm, acq_params, packet_length, n_states, 4)
-                    print('raw_bytes_packet', raw_bytes_packet[0], raw_bytes_packet[1])
                     sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = False
                     n_detb_active = struct.unpack("i", sm.SYS_STATUS.buf[:4])[0]
                     n_imu_boards = struct.unpack("i", sm.SYS_STATUS.buf[6:])[0]
@@ -301,8 +295,6 @@ def parserLoop(queue):
             threshLow = 10 ** (thresholds[0] / 20)
             n_srcs = acq_params.probe['SD']['nSrcs'][0][0][0][0]
             n_dets = acq_params.probe['SD']['nDets'][0][0][0][0]
-            print('n_srcs', n_srcs)
-            print('n_dets', n_dets)
             srcram, opt_power_level, dark_sig, src_module_groups, src_power_low_high = power_calibration_dual_levels(acq_params.meas_list, n_srcs, data_power, thresholds, 1)
 
             time.sleep(5)
@@ -323,7 +315,6 @@ def parserLoop(queue):
             jet_colormap = cm.get_cmap('jet', 80)
             cm_lookup_table = (jet_colormap(np.linspace(0, 1, 80))[:, :3] * 255).astype(np.uint8)
             n_states = len(np.where(acq_params.srcram[0, :, 31] == 0)[0])+1
-            print('n_states', n_states)
             time.sleep(0.5)
             # save state indicesc dark sig, power levels and other information as
             # mat file so that it can be loaded in recorder process and save into statemap when its created.
@@ -725,7 +716,6 @@ def bytes_to_timeseries(raw_bytes, srcram, mapped_indices, meas_list, n_det_boar
                                    for board_idx in range(n_imub_boards)])
         imu_counters = reshaped_data[counter_indices, :]  # Shape: (n_imub_boards, num_packets)
         imu_ids = imu_counters % 8  # Which IMU (0-7) for each board and packet
-        print('imu_ids', imu_ids)
         # Create indices for all sensor data at once
         data_start_indices = np.array([imu_start_idx + board_idx * imu_data_length + 3 
                                       for board_idx in range(n_imub_boards)])
