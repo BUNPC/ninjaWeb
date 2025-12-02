@@ -73,6 +73,8 @@ class NNSharedMemory:
             self.plot_wavelength = shared_memory.SharedMemory(name='plot_wavelength', create=True, size=2)
             self.plot_wavelength.buf[:2] = struct.pack('H', 1)
             self.power_calib_level = shared_memory.SharedMemory(name='power_calib_level', create=True, size=2)
+            self.power_level_input = shared_memory.SharedMemory(name='power_level_input', create=True, size=2)
+            self.power_level_input.buf[:2] = struct.pack('H', 0)
             self.srcram = shared_memory.SharedMemory(name='srcram', create=True, size=self.srcram_nbytes)
             # acq_params = parameter_parser.ParameterParser()
 
@@ -93,6 +95,7 @@ class NNSharedMemory:
             self.plot_imu_idx = shared_memory.SharedMemory(name='plot_imu_idx', create=False)
             self.plot_wavelength = shared_memory.SharedMemory(name='plot_wavelength', create=False)
             self.power_calib_level = shared_memory.SharedMemory(name='power_calib_level', create=False)
+            self.power_level_input = shared_memory.SharedMemory(name='power_level_input', create=False)
             self.srcram = shared_memory.SharedMemory(name='srcram', create=False)
             if parser:
                 ml_sig_dtype = np.int16
@@ -131,6 +134,7 @@ class NNSharedMemory:
         self.plot_imu_idx.close()
         self.plot_wavelength.close()
         self.power_calib_level.close()
+        self.power_level_input.close()
         self.srcram.close()
         self.ml_sig_values.close()
         self.n_poor_srcs.close()
@@ -147,6 +151,7 @@ class NNSharedMemory:
             self.plot_imu_idx.unlink()
             self.plot_wavelength.unlink()
             self.power_calib_level.unlink()
+            self.power_level_input.unlink()
             self.srcram.unlink()
             self.ml_sig_values.unlink()
             self.n_poor_srcs.unlink()

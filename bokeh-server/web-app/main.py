@@ -482,13 +482,23 @@ def get_disk_space():
 def update_memory_callback():
     memory_div.text = get_disk_space()
 
+def update_power_level_ui(power_level):
+    """Updates UI when power level calibration finishes."""
+    power_calib_status_div.text = f"<span style='color: green;'>Power Level Updated to {power_level}.</span>"
+    button_run_power_calib.label = "Power Calibration"
+    button_run_power_calib.button_type = "default"
+
 def blocking_task():
     global prev_power_calib_status
     x0=0
     while True:
         current_power_calib_status = sm.getStatus('power_calib')
-        if prev_power_calib_status == True and current_power_calib_status == False:
+        power_level_input = struct.unpack('H', sm.power_level_input.buf[:2])[0]
+        if prev_power_calib_status == True and current_power_calib_status == False and power_level_input == 0:
             doc.add_next_tick_callback(partial(update_darkplots_and_ui))
+        if prev_power_calib_status == True and current_power_calib_status == False and power_level_input > 0:
+            print("Power level input updated to ", power_level_input)
+            doc.add_next_tick_callback(partial(update_power_level_ui, power_level_input))
         if sm.getStatus('disp_rbuf_wr_idx') != sm.getStatus('disp_rbuf_rd_idx'):
             if not sm.getStatus('sig_level_tuning'):
                 y = sm.disp_rbuf[sm.getStatus('disp_rbuf_rd_idx')%sm.DISP_RBUF_SIZE]
@@ -1171,8 +1181,8 @@ def power_calib_level_callback(attr, old, new):
     try:
         level = int(new)
         if 0 <= level <= 7:
-            # Update shared memory with the new power calibration level
-            sm.power_calib_level.buf[:2] = struct.pack('H', level)
+            # Update shared memory with the new power level input
+            sm.power_level_input.buf[:2] = struct.pack('H', level)
             power_calib_status_div.text = f"<span style='color: blue;'>Power level set to {level}</span>"
         else:
             # Invalid range, revert to previous value
