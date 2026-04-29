@@ -13,6 +13,85 @@ import os
 import datetime
 import glob
 from scipy.io import loadmat, savemat
+import socket
+import subprocess
+
+# OLED display imports (optional, will be None if not available)
+try:
+    import board
+    import busio
+    from PIL import Image, ImageDraw, ImageFont
+    import adafruit_ssd1306
+    OLED_AVAILABLE = True
+except ImportError:
+    OLED_AVAILABLE = False
+
+
+def get_ip_address():
+    """Get the current IP address of the device."""
+    try:
+        result = subprocess.check_output(
+            "hostname -I", shell=True, text=True
+        ).strip()
+        return result.split()[0] if result else "No IP"
+    except Exception:
+        return "No IP"
+
+
+def internet_connected():
+    """Check if internet connection is available."""
+    try:
+        socket.create_connection(("8.8.8.8", 53), timeout=3)
+        return True
+    except OSError:
+        return False
+
+
+def wifi_connected():
+    """Check if WiFi is connected."""
+    try:
+        result = subprocess.check_output(
+            "iwgetid -r", shell=True, text=True
+        ).strip()
+        return True if result else False
+    except Exception:
+        return False
+
+
+def update_oled_display(oled, font):
+    """Update OLED display with network information."""
+    try:
+        OLED_WIDTH = 128
+        OLED_HEIGHT = 32
+        
+        ip = get_ip_address()
+        wifi = wifi_connected()
+        online = internet_connected()
+
+        image = Image.new("1", (OLED_WIDTH, OLED_HEIGHT))
+        draw = ImageDraw.Draw(image)
+
+        # Line 1: WiFi status
+        if wifi:
+            draw.text((0, 0), "WiFi: connected", font=font, fill=255)
+        else:
+            draw.text((0, 0), "WiFi: not connected", font=font, fill=255)
+
+        # Line 2: Internet status
+        if online:
+            draw.text((0, 11), "Internet: Online", font=font, fill=255)
+        else:
+            draw.text((0, 11), "Internet: Offline", font=font, fill=255)
+
+        # Line 3: IP address
+        draw.text((0, 22), f"IP: {ip}", font=font, fill=255)
+
+        oled.image(image)
+        oled.show()
+    except Exception:
+        # Silently ignore OLED update errors
+        pass
+
 
 def parserLoop(queue):
 
@@ -26,6 +105,23 @@ def parserLoop(queue):
     have_packet_length = False
     tt = 0
     previous_time = time.time()
+    
+    # Initialize OLED display if available
+    oled = None
+    oled_font = None
+    last_oled_update = 0
+    if OLED_AVAILABLE:
+        try:
+            OLED_WIDTH = 128
+            OLED_HEIGHT = 32
+            OLED_ADDR = 0x3C
+            i2c = busio.I2C(board.SCL, board.SDA)
+            oled = adafruit_ssd1306.SSD1306_I2C(OLED_WIDTH, OLED_HEIGHT, i2c, addr=OLED_ADDR)
+            oled_font = ImageFont.load_default()
+            print("OLED display initialized successfully")
+        except Exception as e:
+            print(f"OLED display not available: {e}")
+            oled = None
 
     # initialise variables
     opt_power_level = []
@@ -76,11 +172,11 @@ def parserLoop(queue):
                         acc_val = float('nan')
                     else:
                         # Safe print of a representative IMU value (guard against exceptions)
-                        try:
-                            print('imu_data', np.nanmax(4*imu_data[0,0,4,:]/(pow(2,15)-1)))
-                        except Exception as _e:
-                            # If something goes wrong computing a max, ignore and continue
-                            pass
+                        # try:
+                        #     print('imu_data', np.nanmax(4*imu_data[0,0,4,:]/(pow(2,15)-1)))
+                        # except Exception as _e:
+                        #     # If something goes wrong computing a max, ignore and continue
+                        #     pass
 
                         imu_idx = struct.unpack('H', sm.plot_imu_idx.buf[:2])[0]
 
@@ -111,7 +207,7 @@ def parserLoop(queue):
                     current_time = time.time()
                     elapsed_time = time.time()-previous_time
                     previous_time = current_time
-                    # print(f"Elapsed time after parsing data: {elapsed_time:.4f} seconds")
+                    print(f"Elapsed time after parsing data: {elapsed_time:.4f} seconds")
                     # example parse of aux
                     aux_val = float(sum([buf[5+ib]*256**ib for ib in range(3)]) * 3.3/(237)/4095)
                     si = sm.status_shm.buf[sm.STATUS_SHM_IDX['disp_rbuf_wr_idx']]
@@ -150,7 +246,22 @@ def parserLoop(queue):
                     # print(f"Elapsed time in else: {elapsed_time:.4f} seconds")
             else:
                 time.sleep(0.0001)
+                
+                # Update OLED display during idle time if at least 5 seconds have passed
+                # if oled is not None:
+                #     current_time = time.time()
+                #     if current_time - last_oled_update >= 5.0:
+                #         update_oled_display(oled, oled_font)
+                #         last_oled_update = current_time
+                
                 if not sm.status_shm.buf[sm.STATUS_SHM_IDX['run']]:
+                    # Update OLED when system is not running
+                    if oled is not None:
+                        current_time = time.time()
+                        if current_time - last_oled_update >= 5.0:
+                            update_oled_display(oled, oled_font)
+                            last_oled_update = current_time
+                    
                     if sm.status_shm.buf[sm.STATUS_SHM_IDX['update_statemap_file']]:
                         n_samples = 0
                         sm.status_shm.buf[sm.STATUS_SHM_IDX['update_statemap_file']] = False
@@ -188,210 +299,229 @@ def parserLoop(queue):
             if not have_packet_length:
                 packet_length = get_packet_length(sm)
                 have_packet_length = True
-            if sm.status_shm.buf[sm.STATUS_SHM_IDX['fast_power_calib']]:
-                print('fast_power_calibration..............................')
-                sm.power_calib_level.buf[:2] = struct.pack('H', 0)
-                acq_params.srcram = acq_params.create_srcram(acq_params.meas_list, 0)
+            
+            # Get power_level_input from shared memory
+            power_level_input = struct.unpack('H', sm.power_level_input.buf[:2])[0]
+            if power_level_input >=1 and power_level_input <=7:
+                acq_params.srcram = acq_params.create_srcram(acq_params.meas_list, power_level_input)
                 acq_params.mapped_indices = acq_params.map_to_measurementlist(acq_params.srcram, acq_params.meas_list)
                 np.copyto(shared_arr, acq_params.srcram)
-                n_states = len(np.where(acq_params.srcram[0, :, 31] == 0)[0]) + 1
-                print('running for level before start running', 0)
-                sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = True
-                raw_bytes_temp = get_n_frames(sm, acq_params, packet_length, n_states, 1)
-                raw_bytes_packet = get_n_frames(sm, acq_params, packet_length, n_states, 4)
-                sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = False
-                n_detb_active = struct.unpack("i", sm.SYS_STATUS.buf[:4])[0]
-                n_imu_boards = struct.unpack("i", sm.SYS_STATUS.buf[6:])[0]
-                data_ml, data_dark_temp, data_organized_by_state, imu_data = bytes_to_timeseries(raw_bytes_packet,
-                                                                                       acq_params.srcram,
-                                                                                       acq_params.mapped_indices,
-                                                                                       acq_params.meas_list,
-                                                                                       n_detb_active,
-                                                                                       bool(sm.SYS_STATUS.buf[5]),
-                                                                                       bool(sm.SYS_STATUS.buf[4]),
-                                                                                       packet_length,
-                                                                                       n_imu_boards)
-
-                data_dark = np.nanmean(data_dark_temp, axis=0)
-                data_states_dark = data_organized_by_state
-
-                sm.power_calib_level.buf[:2] = struct.pack('H', 1)
-                acq_params.srcram = acq_params.create_srcram_for_all_levels(acq_params.meas_list)
-                acq_params.mapped_indices = acq_params.map_to_measurementlist(acq_params.srcram, acq_params.meas_list)
-                np.copyto(shared_arr, acq_params.srcram)
-                n_states = len(np.where(acq_params.srcram[0, :, 31] == 0)[0]) + 1
-                print('running for level before start running', 0)
-                sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = True
-                raw_bytes_temp = get_n_frames(sm, acq_params, packet_length, n_states, 1)
-                raw_bytes_packet = get_n_frames(sm, acq_params, packet_length, n_states, 4)
-                sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = False
-                n_detb_active = struct.unpack("i", sm.SYS_STATUS.buf[:4])[0]
-                n_imu_boards = struct.unpack("i", sm.SYS_STATUS.buf[6:])[0]
-
-                srcpower_low_high = np.ones((8 * 7, len(acq_params.meas_list), 2), dtype='uint8')
-
-                for iPower in range(pow_range):
-                    acq_params.mapped_indices = acq_params.map_to_measurementlist(acq_params.srcram,
-                                                                                  acq_params.meas_list, srcpower_low_high=srcpower_low_high)
-                    data_ml, data_dark_temp, data_organized_by_state, imu_data = bytes_to_timeseries(raw_bytes_packet,
-                                                                                       acq_params.srcram,
-                                                                                       acq_params.mapped_indices,
-                                                                                       acq_params.meas_list,
-                                                                                       n_detb_active,
-                                                                                       bool(sm.SYS_STATUS.buf[5]),
-                                                                                       bool(sm.SYS_STATUS.buf[4]),
-                                                                                       packet_length,
-                                                                                       n_imu_boards)
-                    data_ml = np.transpose(data_ml)
-                    if iPower == 0:
-                        data_states_power = np.zeros((data_organized_by_state.shape[1], data_organized_by_state.shape[2], pow_range))
-                        data_power = np.zeros((data_dark_temp.shape[1], pow_range))
-                    data_power[:, iPower] = np.mean(data_ml, axis=1, where=~np.isnan(data_ml))
-                    data_states_power[:, :, iPower] = np.mean(data_organized_by_state, axis=0,
-                                                                  where=~np.isnan(data_organized_by_state))
+                
+                # Signal that srcram is ready to be uploaded
+                sm.power_calib_level.buf[:2] = struct.pack('H', 8)
+                sm.status_shm.buf[sm.STATUS_SHM_IDX['power_calib']] = False
+                mat_data = {}
+                state_indices = acq_params.mapped_indices + np.array([1, 1, 2])
+                mat_data['stateIndices'] = state_indices.astype(np.float64)
+                mat_data['optPowerLevel'] =  []
+                mat_data['srcPowerLowHigh'] = []
+                mat_data['dataLEDPowerCalibration'] = []
+                mat_data['dSig'] = []
+                mat_data['srcModuleGroups'] = []
+                data_dir = os.path.join('..', 'meas', 'tmp_runtime_data')
+                if not os.path.exists(data_dir):
+                    os.makedirs(data_dir)
+                file_path = os.path.join(data_dir, 'statemap_additions.mat')
+                savemat(file_path, mat_data)
             else:
-                for iPower  in range(pow_range+1):
-                    print('running for level ', iPower)
-                    sm.power_calib_level.buf[:2] = struct.pack('H', iPower)
-                    acq_params.srcram = acq_params.create_srcram(acq_params.meas_list, iPower)
+                if sm.status_shm.buf[sm.STATUS_SHM_IDX['fast_power_calib']]:
+                    sm.power_calib_level.buf[:2] = struct.pack('H', 0)
+                    acq_params.srcram = acq_params.create_srcram(acq_params.meas_list, 0)
                     acq_params.mapped_indices = acq_params.map_to_measurementlist(acq_params.srcram, acq_params.meas_list)
                     np.copyto(shared_arr, acq_params.srcram)
-                    n_states = len(np.where(acq_params.srcram[0, :, 31] == 0)[0])+1
-                    print('running for level before start running', iPower)
+                    n_states = len(np.where(acq_params.srcram[0, :, 31] == 0)[0]) + 1
                     sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = True
                     raw_bytes_temp = get_n_frames(sm, acq_params, packet_length, n_states, 1)
                     raw_bytes_packet = get_n_frames(sm, acq_params, packet_length, n_states, 4)
                     sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = False
                     n_detb_active = struct.unpack("i", sm.SYS_STATUS.buf[:4])[0]
                     n_imu_boards = struct.unpack("i", sm.SYS_STATUS.buf[6:])[0]
-                    data_ml, data_dark_temp, data_organized_by_state, imu_data = bytes_to_timeseries(raw_bytes_packet, acq_params.srcram,
-                                                                                      acq_params.mapped_indices,
-                                                                                      acq_params.meas_list, n_detb_active,
-                                                                                      bool(sm.SYS_STATUS.buf[5]),
-                                                                                      bool(sm.SYS_STATUS.buf[4]),
-                                                                                      packet_length,
-                                                                                      n_imu_boards)
-                    data_ml = np.transpose(data_ml)
-                    if iPower > 0:
-                        data_power[:, iPower - 1] = np.mean(data_ml, axis=1, where=~np.isnan(data_ml))
-                        data_states_power[:, :, iPower - 1] = np.mean(data_organized_by_state, axis=0, where=~np.isnan(data_organized_by_state))
-                    else:
-                        data_dark = np.nanmean(data_dark_temp, axis=0)
-                        data_states_dark = data_organized_by_state
-                        data_states_power = np.zeros((data_organized_by_state.shape[1], data_organized_by_state.shape[2], pow_range))
-                        data_power = np.zeros((data_dark_temp.shape[1], pow_range))
+                    data_ml, data_dark_temp, data_organized_by_state, imu_data = bytes_to_timeseries(raw_bytes_packet,
+                                                                                        acq_params.srcram,
+                                                                                        acq_params.mapped_indices,
+                                                                                        acq_params.meas_list,
+                                                                                        n_detb_active,
+                                                                                        bool(sm.SYS_STATUS.buf[5]),
+                                                                                        bool(sm.SYS_STATUS.buf[4]),
+                                                                                        packet_length,
+                                                                                        n_imu_boards)
 
-            # Save `data_dark` and `data_states_dark` for plotting dark state results in the Power Calibration GUI.
-            # These results are stored in the `tmp_runtime_data` folder for access by the web application process.
-            data_dir = os.path.join('..', 'meas', 'tmp_runtime_data')
-            if not os.path.exists(data_dir):
-                os.makedirs(data_dir)
-            file_path = os.path.join(data_dir, 'dark.mat')
-            dark_mat = {'data_dark': data_dark, 'data_states_dark': data_states_dark}
-            savemat(file_path, dark_mat)
+                    data_dark = np.nanmean(data_dark_temp, axis=0)
+                    data_states_dark = data_organized_by_state
 
-            thresholds = [-45.7625, -2.2407]
-            threshHigh = 10 ** (thresholds[1] / 20)
-            threshLow = 10 ** (thresholds[0] / 20)
-            n_srcs = acq_params.probe['SD']['nSrcs'][0][0][0][0]
-            n_dets = acq_params.probe['SD']['nDets'][0][0][0][0]
-            srcram, opt_power_level, dark_sig, src_module_groups, src_power_low_high = power_calibration_dual_levels(acq_params.meas_list, n_srcs, data_power, thresholds, 1)
+                    sm.power_calib_level.buf[:2] = struct.pack('H', 1)
+                    acq_params.srcram = acq_params.create_srcram_for_all_levels(acq_params.meas_list)
+                    acq_params.mapped_indices = acq_params.map_to_measurementlist(acq_params.srcram, acq_params.meas_list)
+                    np.copyto(shared_arr, acq_params.srcram)
+                    n_states = len(np.where(acq_params.srcram[0, :, 31] == 0)[0]) + 1
+                    sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = True
+                    raw_bytes_temp = get_n_frames(sm, acq_params, packet_length, n_states, 1)
+                    raw_bytes_packet = get_n_frames(sm, acq_params, packet_length, n_states, 4)
+                    sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = False
+                    n_detb_active = struct.unpack("i", sm.SYS_STATUS.buf[:4])[0]
+                    n_imu_boards = struct.unpack("i", sm.SYS_STATUS.buf[6:])[0]
 
-            time.sleep(5)
-            acq_params.srcram = srcram
-            np.copyto(shared_arr, acq_params.srcram)
-            acq_params.mapped_indices = acq_params.map_to_measurementlist(acq_params.srcram,acq_params.meas_list, src_power_low_high)
-            # if power_calib_level == 8, srcram will be uploaded
-            sm.power_calib_level.buf[:2] = struct.pack('H', 8)
+                    srcpower_low_high = np.ones((8 * 7, len(acq_params.meas_list), 2), dtype='uint8')
 
-            lst1 = np.where(acq_params.meas_list[:, 3] == 1)[0]
-            lst2 = np.where(acq_params.meas_list[:, 3] == 2)[0]
+                    for iPower in range(pow_range):
+                        acq_params.mapped_indices = acq_params.map_to_measurementlist(acq_params.srcram,
+                                                                                    acq_params.meas_list, srcpower_low_high=srcpower_low_high)
+                        data_ml, data_dark_temp, data_organized_by_state, imu_data = bytes_to_timeseries(raw_bytes_packet,
+                                                                                        acq_params.srcram,
+                                                                                        acq_params.mapped_indices,
+                                                                                        acq_params.meas_list,
+                                                                                        n_detb_active,
+                                                                                        bool(sm.SYS_STATUS.buf[5]),
+                                                                                        bool(sm.SYS_STATUS.buf[4]),
+                                                                                        packet_length,
+                                                                                        n_imu_boards)
+                        data_ml = np.transpose(data_ml)
+                        if iPower == 0:
+                            data_states_power = np.zeros((data_organized_by_state.shape[1], data_organized_by_state.shape[2], pow_range))
+                            data_power = np.zeros((data_dark_temp.shape[1], pow_range))
+                        data_power[:, iPower] = np.mean(data_ml, axis=1, where=~np.isnan(data_ml))
+                        data_states_power[:, :, iPower] = np.mean(data_organized_by_state, axis=0,
+                                                                    where=~np.isnan(data_organized_by_state))
+                else:
+                    for iPower  in range(pow_range+1):
+                        print('running for level ', iPower)
+                        sm.power_calib_level.buf[:2] = struct.pack('H', iPower)
+                        acq_params.srcram = acq_params.create_srcram(acq_params.meas_list, iPower)
+                        acq_params.mapped_indices = acq_params.map_to_measurementlist(acq_params.srcram, acq_params.meas_list)
+                        np.copyto(shared_arr, acq_params.srcram)
+                        n_states = len(np.where(acq_params.srcram[0, :, 31] == 0)[0])+1
+                        sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = True
+                        raw_bytes_temp = get_n_frames(sm, acq_params, packet_length, n_states, 1)
+                        raw_bytes_packet = get_n_frames(sm, acq_params, packet_length, n_states, 4)
+                        sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = False
+                        n_detb_active = struct.unpack("i", sm.SYS_STATUS.buf[:4])[0]
+                        n_imu_boards = struct.unpack("i", sm.SYS_STATUS.buf[6:])[0]
+                        data_ml, data_dark_temp, data_organized_by_state, imu_data = bytes_to_timeseries(raw_bytes_packet, acq_params.srcram,
+                                                                                        acq_params.mapped_indices,
+                                                                                        acq_params.meas_list, n_detb_active,
+                                                                                        bool(sm.SYS_STATUS.buf[5]),
+                                                                                        bool(sm.SYS_STATUS.buf[4]),
+                                                                                        packet_length,
+                                                                                        n_imu_boards)
+                        data_ml = np.transpose(data_ml)
+                        if iPower > 0:
+                            data_power[:, iPower - 1] = np.mean(data_ml, axis=1, where=~np.isnan(data_ml))
+                            data_states_power[:, :, iPower - 1] = np.mean(data_organized_by_state, axis=0, where=~np.isnan(data_organized_by_state))
+                        else:
+                            data_dark = np.nanmean(data_dark_temp, axis=0)
+                            data_states_dark = data_organized_by_state
+                            data_states_power = np.zeros((data_organized_by_state.shape[1], data_organized_by_state.shape[2], pow_range))
+                            data_power = np.zeros((data_dark_temp.shape[1], pow_range))
 
-            sm.status_shm.buf[sm.STATUS_SHM_IDX['power_calib']] = False
-            sm.status_shm.buf[sm.STATUS_SHM_IDX['sig_level_tuning']] = True
-            print('running signal level adjustment')
-            sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = True
-            ml_sig_values = np.ones(len(lst1), dtype=np.int16)
-            jet_colormap = cm.get_cmap('jet', 80)
-            cm_lookup_table = (jet_colormap(np.linspace(0, 1, 80))[:, :3] * 255).astype(np.uint8)
-            n_states = len(np.where(acq_params.srcram[0, :, 31] == 0)[0])+1
-            time.sleep(0.5)
-            # save state indicesc dark sig, power levels and other information as
-            # mat file so that it can be loaded in recorder process and save into statemap when its created.
-            mat_data = {}
-            state_indices = acq_params.mapped_indices + np.array([1, 1, 2])
-            mat_data['stateIndices'] = state_indices.astype(np.float64)
-            opt_power_level_mat = opt_power_level + 1
-            mat_data['optPowerLevel'] =  opt_power_level_mat.astype(np.float64)
-            mat_data['srcPowerLowHigh'] = src_power_low_high.astype(np.float64)
-            mat_data['dataLEDPowerCalibration'] = data_power.astype(np.float64)
-            mat_data['dSig'] = dark_sig.astype(np.float64)
-            src_module_groups_float64 = [np.array(sublist, dtype=np.float64) for sublist in
-                                         src_module_groups]
-            mat_data['srcModuleGroups'] = src_module_groups_float64
-            data_dir = os.path.join('..', 'meas', 'tmp_runtime_data')
-            if not os.path.exists(data_dir):
-                os.makedirs(data_dir)
-            file_path = os.path.join(data_dir, 'statemap_additions.mat')
-            savemat(file_path, mat_data)
-            while True:
-                if sm.getStatus('raw_rbuf_wr_idx') != sm.getStatus('raw_rbuf_rd_idx'):
-                    print('inside signal level adjustment')
-                if not sm.status_shm.buf[sm.STATUS_SHM_IDX['sig_level_tuning']]:
-                    break
-                si = sm.status_shm.buf[sm.STATUS_SHM_IDX['raw_rbuf_rd_idx']] % sm.RAW_RBUF_SLOTS * sm.RAW_RBUF_SLOT_SIZE
-                se = si + sm.RAW_RBUF_SLOT_SIZE
-                sm.status_shm.buf[sm.STATUS_SHM_IDX['raw_rbuf_rd_idx']] = (sm.status_shm.buf[sm.STATUS_SHM_IDX[
-                    'raw_rbuf_rd_idx']] + 1) % sm.RAW_RBUF_SLOTS
-                raw_bytes_packet_temp = get_n_frames(sm, acq_params, packet_length, n_states, 1)
-                raw_bytes_packet = get_n_frames(sm, acq_params, packet_length,n_states, 2)
-                n_detb_active = struct.unpack("i", sm.SYS_STATUS.buf[:4])[0]
-                n_imu_boards = struct.unpack("i", sm.SYS_STATUS.buf[6:])[0]
-                data_ml, data_dark_temp, data_organized_by_state, imu_data = bytes_to_timeseries(raw_bytes_packet, acq_params.srcram,
-                                                                                       acq_params.mapped_indices,
-                                                                                       acq_params.meas_list, n_detb_active,
-                                                                                       bool(sm.SYS_STATUS.buf[5]),
-                                                                                       bool(sm.SYS_STATUS.buf[4]),
-                                                                                       packet_length,
-                                                                                       n_imu_boards)
+                # Save `data_dark` and `data_states_dark` for plotting dark state results in the Power Calibration GUI.
+                # These results are stored in the `tmp_runtime_data` folder for access by the web application process.
+                data_dir = os.path.join('..', 'meas', 'tmp_runtime_data')
+                if not os.path.exists(data_dir):
+                    os.makedirs(data_dir)
+                file_path = os.path.join(data_dir, 'dark.mat')
+                dark_mat = {'data_dark': data_dark, 'data_states_dark': data_states_dark}
+                savemat(file_path, dark_mat)
 
-                data_sig = np.nanmean(data_ml, axis=0)
+                thresholds = [-45.7625, -2.2407]
+                threshHigh = 10 ** (thresholds[1] / 20)
+                threshLow = 10 ** (thresholds[0] / 20)
+                n_srcs = acq_params.probe['SD']['nSrcs'][0][0][0][0]
+                n_dets = acq_params.probe['SD']['nDets'][0][0][0][0]
+                srcram, opt_power_level, dark_sig, src_module_groups, src_power_low_high = power_calibration_dual_levels(acq_params.meas_list, n_srcs, data_power, thresholds, 1)
 
-                # Plot saturated and poor SNR channels
-                lsth = np.where((data_sig[lst1] > threshHigh) | (data_sig[lst2] > threshHigh))[0]
-                lstl = np.where((data_sig[lst1] < threshLow) | (data_sig[lst2] < threshLow))[0]
+                time.sleep(5)
+                acq_params.srcram = srcram
+                np.copyto(shared_arr, acq_params.srcram)
+                acq_params.mapped_indices = acq_params.map_to_measurementlist(acq_params.srcram,acq_params.meas_list, src_power_low_high)
+                # if power_calib_level == 8, srcram will be uploaded
+                sm.power_calib_level.buf[:2] = struct.pack('H', 8)
 
-                lsth1 = np.where(data_sig[lst1] > threshHigh)[0]
-                lstl1 = np.where(data_sig[lst1] < threshLow)[0]
+                lst1 = np.where(acq_params.meas_list[:, 3] == 1)[0]
+                lst2 = np.where(acq_params.meas_list[:, 3] == 2)[0]
 
-                lsth2 = np.where(data_sig[lst2] > threshHigh)[0]
-                lstl2 = np.where(data_sig[lst2] < threshLow)[0]
-
-                arr_lengths = np.array([len(lsth), len(lsth1), len(lsth2), len(lstl), len(lstl1), len(lstl2)])
-
-                ml_idx_sat = lst1[lsth]
+                sm.status_shm.buf[sm.STATUS_SHM_IDX['power_calib']] = False
+                sm.status_shm.buf[sm.STATUS_SHM_IDX['sig_level_tuning']] = True
+                sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = True
                 ml_sig_values = np.ones(len(lst1), dtype=np.int16)
-                ml_sig_values[ml_idx_sat] = 2
-                n_poor_srcs = np.zeros(n_srcs, dtype=np.int16)
-                n_poor_dets = np.zeros(n_dets, dtype=np.int16)
+                jet_colormap = cm.get_cmap('jet', 80)
+                cm_lookup_table = (jet_colormap(np.linspace(0, 1, 80))[:, :3] * 255).astype(np.uint8)
+                n_states = len(np.where(acq_params.srcram[0, :, 31] == 0)[0])+1
+                time.sleep(0.5)
+                # save state indicesc dark sig, power levels and other information as
+                # mat file so that it can be loaded in recorder process and save into statemap when its created.
+                mat_data = {}
+                state_indices = acq_params.mapped_indices + np.array([1, 1, 2])
+                mat_data['stateIndices'] = state_indices.astype(np.float64)
+                opt_power_level_mat = opt_power_level + 1
+                mat_data['optPowerLevel'] =  opt_power_level_mat.astype(np.float64)
+                mat_data['srcPowerLowHigh'] = src_power_low_high.astype(np.float64)
+                mat_data['dataLEDPowerCalibration'] = data_power.astype(np.float64)
+                mat_data['dSig'] = dark_sig.astype(np.float64)
+                src_module_groups_float64 = [np.array(sublist, dtype=np.float64) for sublist in
+                                            src_module_groups]
+                mat_data['srcModuleGroups'] = src_module_groups_float64
+                data_dir = os.path.join('..', 'meas', 'tmp_runtime_data')
+                if not os.path.exists(data_dir):
+                    os.makedirs(data_dir)
+                file_path = os.path.join(data_dir, 'statemap_additions.mat')
+                savemat(file_path, mat_data)
+                while True:
+                    # if sm.getStatus('raw_rbuf_wr_idx') != sm.getStatus('raw_rbuf_rd_idx'):
+                    #     print('inside signal level adjustment')
+                    if not sm.status_shm.buf[sm.STATUS_SHM_IDX['sig_level_tuning']]:
+                        break
+                    si = sm.status_shm.buf[sm.STATUS_SHM_IDX['raw_rbuf_rd_idx']] % sm.RAW_RBUF_SLOTS * sm.RAW_RBUF_SLOT_SIZE
+                    se = si + sm.RAW_RBUF_SLOT_SIZE
+                    sm.status_shm.buf[sm.STATUS_SHM_IDX['raw_rbuf_rd_idx']] = (sm.status_shm.buf[sm.STATUS_SHM_IDX[
+                        'raw_rbuf_rd_idx']] + 1) % sm.RAW_RBUF_SLOTS
+                    raw_bytes_packet_temp = get_n_frames(sm, acq_params, packet_length, n_states, 1)
+                    raw_bytes_packet = get_n_frames(sm, acq_params, packet_length,n_states, 2)
+                    n_detb_active = struct.unpack("i", sm.SYS_STATUS.buf[:4])[0]
+                    n_imu_boards = struct.unpack("i", sm.SYS_STATUS.buf[6:])[0]
+                    data_ml, data_dark_temp, data_organized_by_state, imu_data = bytes_to_timeseries(raw_bytes_packet, acq_params.srcram,
+                                                                                        acq_params.mapped_indices,
+                                                                                        acq_params.meas_list, n_detb_active,
+                                                                                        bool(sm.SYS_STATUS.buf[5]),
+                                                                                        bool(sm.SYS_STATUS.buf[4]),
+                                                                                        packet_length,
+                                                                                        n_imu_boards)
 
-                lst_tmp1 = lst1[lstl]
-                lst_tmp2 = lst2[lstl]
+                    data_sig = np.nanmean(data_ml, axis=0)
 
-                for i_ml in range(len(lstl)):
-                    n_poor_srcs[int(acq_params.meas_list[lst_tmp1[i_ml],0])-1] += 1
-                    n_poor_dets[int(acq_params.meas_list[lst_tmp1[i_ml],1])-1] += 1
-                    i_col = int(np.ceil((20 * np.log10(max(min(min(data_sig[lst_tmp1[i_ml]], data_sig[lst_tmp2[i_ml]]), 1e-2), 1e-4)) + 81) * cm_lookup_table.shape[0] / 41))
-                    ml_sig_values[lstl[i_ml]] = -i_col
-                # print('ml_sig_values = ', ml_sig_values)
+                    # Plot saturated and poor SNR channels
+                    lsth = np.where((data_sig[lst1] > threshHigh) | (data_sig[lst2] > threshHigh))[0]
+                    lstl = np.where((data_sig[lst1] < threshLow) | (data_sig[lst2] < threshLow))[0]
 
-                np.copyto(shared_arr_ml_sig, ml_sig_values)
-                np.copyto(shared_arr_n_poor_srcs, n_poor_srcs)
-                np.copyto(shared_arr_n_poor_dets, n_poor_dets)
-                np.copyto(shared_arr_plot_disp_info, arr_lengths)
-                sm.status_shm.buf[sm.STATUS_SHM_IDX['disp_rbuf_wr_idx']] = (sm.status_shm.buf[sm.STATUS_SHM_IDX[
-                    'disp_rbuf_wr_idx']] + 1) % sm.DISP_RBUF_SIZE
-                time.sleep(0.0001)
+                    lsth1 = np.where(data_sig[lst1] > threshHigh)[0]
+                    lstl1 = np.where(data_sig[lst1] < threshLow)[0]
+
+                    lsth2 = np.where(data_sig[lst2] > threshHigh)[0]
+                    lstl2 = np.where(data_sig[lst2] < threshLow)[0]
+
+                    arr_lengths = np.array([len(lsth), len(lsth1), len(lsth2), len(lstl), len(lstl1), len(lstl2)])
+
+                    ml_idx_sat = lst1[lsth]
+                    ml_sig_values = np.ones(len(lst1), dtype=np.int16)
+                    ml_sig_values[ml_idx_sat] = 2
+                    n_poor_srcs = np.zeros(n_srcs, dtype=np.int16)
+                    n_poor_dets = np.zeros(n_dets, dtype=np.int16)
+
+                    lst_tmp1 = lst1[lstl]
+                    lst_tmp2 = lst2[lstl]
+
+                    for i_ml in range(len(lstl)):
+                        n_poor_srcs[int(acq_params.meas_list[lst_tmp1[i_ml],0])-1] += 1
+                        n_poor_dets[int(acq_params.meas_list[lst_tmp1[i_ml],1])-1] += 1
+                        i_col = int(np.ceil((20 * np.log10(max(min(min(data_sig[lst_tmp1[i_ml]], data_sig[lst_tmp2[i_ml]]), 1e-2), 1e-4)) + 81) * cm_lookup_table.shape[0] / 41))
+                        ml_sig_values[lstl[i_ml]] = -i_col
+
+                    np.copyto(shared_arr_ml_sig, ml_sig_values)
+                    np.copyto(shared_arr_n_poor_srcs, n_poor_srcs)
+                    np.copyto(shared_arr_n_poor_dets, n_poor_dets)
+                    np.copyto(shared_arr_plot_disp_info, arr_lengths)
+                    sm.status_shm.buf[sm.STATUS_SHM_IDX['disp_rbuf_wr_idx']] = (sm.status_shm.buf[sm.STATUS_SHM_IDX[
+                        'disp_rbuf_wr_idx']] + 1) % sm.DISP_RBUF_SIZE
+                    time.sleep(0.0001)
 
     # clean up when shutting down
     sm.close()
@@ -424,7 +554,6 @@ def get_packet_length(sm):
     payload_size = (n_det_boards+n_imu_boards) * det_bytes_per_board
     offset = len(header_indicator) + state_number_length + aux_bytes  # offset for first payload byte
     packet_length = offset + payload_size + acc_bytes
-    print('packet_length', packet_length)
     return packet_length
 
 def get_n_frames(sm, acq_params, packet_length, n_states, n):
@@ -461,7 +590,6 @@ def get_n_frames(sm, acq_params, packet_length, n_states, n):
         if not sm.status_shm.buf[sm.STATUS_SHM_IDX['run']]:
             break
 
-    print('end get n_frames')
     return raw_bytes_packet
 
 def power_calibration_dual_levels(ml, nSrcs, dataLEDPowerCalibration, thresholds, flagSpatialMultiplex):

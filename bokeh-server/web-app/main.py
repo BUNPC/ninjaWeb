@@ -921,7 +921,7 @@ download_file_select.on_change('value', download_file_callback)
 
 # Upload to SCC Server functionality
 def upload_scc_callback():
-    """Upload selected date folder to SCC server using rsync"""
+    """Upload selected date folder to SCC server (via Raspberry Pi) using rsync"""
     selected_date = upload_date_select.value
     if not selected_date:
         upload_status_div.text = "<span style='color: red;'>Please select a date to upload</span>"
@@ -940,10 +940,10 @@ def upload_scc_callback():
         
         def upload_thread():
             try:
-                # SCC Server connection details
-                hostname = "scc1.bu.edu"
-                username = "skura"
-                remote_path = "/projectnb/nphfnirs/ninjaNIRSAutoUpload"
+                # Raspberry Pi Server connection details
+                hostname = "100.99.42.54"  # Change to your Pi's hostname or IP address
+                username = "NinjaNIRS"  # Change to your Pi's username
+                remote_path = "/home/NinjaNIRS/ninjaNIRS_uploads"  # Change to your desired path
                 
                 # Local path to upload
                 local_path = os.path.join("../meas", selected_date)
@@ -1004,6 +1004,17 @@ def upload_scc_callback():
                 process.wait()
                 
                 if process.returncode == 0:
+                    # Create completion marker file to trigger SCC auto-forward
+                    try:
+                        marker_cmd = [
+                            'ssh',
+                            f'{username}@{hostname}',
+                            f'touch {remote_path}/{selected_date}/.upload_complete'
+                        ]
+                        subprocess.run(marker_cmd, check=True, capture_output=True)
+                    except Exception as marker_error:
+                        print(f"Warning: Could not create completion marker: {marker_error}")
+                    
                     doc.add_next_tick_callback(lambda: setattr(upload_status_div, 'text', 
                         f"<span style='color: green;'>Successfully uploaded {selected_date} via rsync ({transferred_files} files)</span>"))
                 else:
