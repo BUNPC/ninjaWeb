@@ -13,6 +13,7 @@ import os
 import datetime
 import glob
 from scipy.io import loadmat, savemat
+from get_extinctions import get_extinctions
 
 def parserLoop(queue):
 
@@ -26,6 +27,31 @@ def parserLoop(queue):
     have_packet_length = False
     tt = 0
     previous_time = time.time()
+
+    # Get wavelengths from probe configuration
+    wavelengths = acq_params.probe['SD']['Lambda'][0][0][0]  # Array of wavelengths in nm
+    print(f"Wavelengths: {wavelengths} nm")
+    
+    # Get extinction coefficients for the wavelengths
+    ext_coeff, citation = get_extinctions(wavelengths, which_spectrum=0)
+    # ext_coeff shape: (n_wavelengths, 5) where columns are [HbO, Hb, H2O, lipid, aa3]
+    epsilon_hbo = ext_coeff[:, 0]  # HbO extinction coefficients for each wavelength
+    epsilon_hb = ext_coeff[:, 1]   # Hb extinction coefficients for each wavelength
+    print(f"Extinction coefficients loaded:")
+    print(f"  HbO: {epsilon_hbo}")
+    print(f"  Hb: {epsilon_hb}")
+    
+    # Create extinction coefficient matrix for inversion
+    # [ΔC_HbO, ΔC_Hb] = inv([[ε_HbO_λ1, ε_Hb_λ1], [ε_HbO_λ2, ε_Hb_λ2]]) * [ΔOD_λ1, ΔOD_λ2]
+    ext_matrix = np.array([[epsilon_hbo[0], epsilon_hb[0]],
+                           [epsilon_hbo[1], epsilon_hb[1]]])
+    ext_matrix_inv = np.linalg.inv(ext_matrix)
+    print(f"Extinction matrix inverse calculated")
+    
+    # Path length and DPF (differential path length factor)
+    # Assuming DPF = 1 and path length d = 1 cm for now
+    path_length = 1.0  # cm
+    dpf = 1.0
 
     # initialise variables
     opt_power_level = []
@@ -129,12 +155,61 @@ def parserLoop(queue):
                         ml_idx = ml_idx+ml_length
                     sig_val = float(data_ml[:,ml_idx][0])
                     sig_mean = float(data_ml_mean[:,ml_idx][0])
-                    if sm.getStatus('delta_OD'):
-                        sig = -np.log(sig_val/sig_mean)
-                        sig_value = sig.item()
+                    
+                    # Get display mode from shared memory
+                    display_mode = struct.unpack('H', sm.plot_display_mode.buf[:2])[0]
+                    
+                    # Calculate the appropriate value based on display mode
+                    if display_mode == 0:  # Raw Signal
+                        display_value = sig_val
+                    elif display_mode == 1:  # Delta OD
+                        if sig_mean > 0:
+                            sig = -np.log(sig_val/sig_mean)
+                            display_value = sig.item()
+                        else:
+                            display_value = 0.0
+                    elif display_mode in [2, 3]:  # HbO or Hb
+                        try:
+                            # Get the base ml_idx (without wavelength offset)
+                            base_ml_idx = ml_idx if selected_wavelenth == 1 else ml_idx - ml_length
+                            
+                            # Get values for both wavelengths
+                            sig_val_wl1 = float(data_ml[:, base_ml_idx][0])
+                            sig_mean_wl1 = float(data_ml_mean[:, base_ml_idx][0])
+                            sig_val_wl2 = float(data_ml[:, base_ml_idx + ml_length][0])
+                            sig_mean_wl2 = float(data_ml_mean[:, base_ml_idx + ml_length][0])
+                            
+                            # Calculate optical density for both wavelengths
+                            od_wl1 = -np.log(sig_val_wl1 / sig_mean_wl1) if sig_mean_wl1 > 0 else 0
+                            od_wl2 = -np.log(sig_val_wl2 / sig_mean_wl2) if sig_mean_wl2 > 0 else 0
+                            
+                            # Calculate concentration changes using Modified Beer-Lambert Law
+                            od_vector = np.array([od_wl1, od_wl2])
+                            conc_changes = ext_matrix_inv @ od_vector / (path_length * dpf)
+                            
+                            delta_hbo = conc_changes[0]  # Change in HbO concentration [μM]
+                            delta_hb = conc_changes[1]   # Change in Hb concentration [μM]
+                            
+                            # Select which value to display
+                            if display_mode == 2:
+                                display_value = delta_hbo
+                            else:  # display_mode == 3
+                                display_value = delta_hb
+                            
+                            # Print for debugging (can be removed later)
+                            if n_samples % 100 == 0:  # Print every 100 samples to avoid flooding
+                                print(f"OD: λ1={od_wl1:.6f}, λ2={od_wl2:.6f} | ΔHbO={delta_hbo:.6f} μM, ΔHb={delta_hb:.6f} μM")
+                        
+                        except Exception as e:
+                            # Handle any calculation errors
+                            display_value = 0.0
+                            if n_samples % 1000 == 0:  # Print errors occasionally
+                                print(f"Error calculating hemoglobin: {e}")
                     else:
-                        sig_value = sig_val
-                    sm.disp_rbuf[si] = sig_value
+                        display_value = sig_val  # Fallback to raw signal
+                    
+                    # Convert to Python float for ShareableList compatibility
+                    sm.disp_rbuf[si] = float(display_value)
                     sm.acc_rbuf[si] = acc_val
                     if np.isnan(sm.disp_rbuf_time[si-1]):
                         sm.disp_rbuf_time[si] = 0
@@ -445,14 +520,16 @@ def get_n_frames(sm, acq_params, packet_length, n_states, n):
             raw_bytes = np.frombuffer(buf, dtype=np.uint8)
 
             if raw_bytes[1] == n_states-1 and np.any(raw_bytes_packet != 0): #len(raw_bytes_packet) != 0:
-                raw_bytes_packet[raw_bytes[1]*packet_length:(raw_bytes[1]+1)*packet_length] = raw_bytes[:packet_length]
+                idx = int(raw_bytes[1])  # Convert to int to avoid uint8 overflow
+                raw_bytes_packet[idx*packet_length:(idx+1)*packet_length] = raw_bytes[:packet_length]
                 frame_counter += 1
                 if frame_counter >= n:
                     break
             else:
                 # raw_bytes_packet = np.append(raw_bytes_packet, raw_bytes[:packet_length])
                 # print('current byte index and length', raw_bytes[1]*packet_length, (raw_bytes[1]+1)*packet_length)
-                raw_bytes_packet[raw_bytes[1]*packet_length:(raw_bytes[1]+1)*packet_length] = raw_bytes[:packet_length]
+                idx = int(raw_bytes[1])  # Convert to int to avoid uint8 overflow
+                raw_bytes_packet[idx*packet_length:(idx+1)*packet_length] = raw_bytes[:packet_length]
                 previous_time, elapsed_time = get_lapsed_time(previous_time)
                 # print(f"Elapsed time in get n frames: {elapsed_time:.4f} seconds")
                 # print('raw bytes[1] and n_states:', raw_bytes[1], n_states)

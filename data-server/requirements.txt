@@ -11,7 +11,7 @@ idna==3.3
 kiwisolver==1.4.8
 lgpio==0.2.2.0
 matplotlib==3.10.1
-numpy==1.24.2
+numpy==2.1.0
 packaging==24.2
 pigpio==1.78
 pillow==11.1.0

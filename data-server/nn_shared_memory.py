@@ -72,6 +72,8 @@ class NNSharedMemory:
             self.plot_imu_idx.buf[:2] = struct.pack('H', 255)  # Initialize to 255 for "None" selection
             self.plot_wavelength = shared_memory.SharedMemory(name='plot_wavelength', create=True, size=2)
             self.plot_wavelength.buf[:2] = struct.pack('H', 1)
+            self.plot_display_mode = shared_memory.SharedMemory(name='plot_display_mode', create=True, size=2)
+            self.plot_display_mode.buf[:2] = struct.pack('H', 1)  # Default to Delta OD
             self.power_calib_level = shared_memory.SharedMemory(name='power_calib_level', create=True, size=2)
             self.srcram = shared_memory.SharedMemory(name='srcram', create=True, size=self.srcram_nbytes)
             # acq_params = parameter_parser.ParameterParser()
@@ -92,17 +94,15 @@ class NNSharedMemory:
             self.plot_ml_idx = shared_memory.SharedMemory(name='plot_ml_idx', create=False)
             self.plot_imu_idx = shared_memory.SharedMemory(name='plot_imu_idx', create=False)
             self.plot_wavelength = shared_memory.SharedMemory(name='plot_wavelength', create=False)
+            self.plot_display_mode = shared_memory.SharedMemory(name='plot_display_mode', create=False)
             self.power_calib_level = shared_memory.SharedMemory(name='power_calib_level', create=False)
             self.srcram = shared_memory.SharedMemory(name='srcram', create=False)
             if parser:
                 ml_sig_dtype = np.int16
-                ml_sig_values_size = ml_length*np.dtype(ml_sig_dtype).itemsize
-                n_poor_srcs_size = n_srcs*np.dtype(ml_sig_dtype).itemsize
-                print(type(n_dets))
-                print(n_dets)
-                n_poor_dets_size = n_dets * np.dtype(ml_sig_dtype).itemsize
-                print(n_poor_dets_size)
-                print(type(n_poor_dets_size))
+                # Convert to int() to avoid numpy type overflow
+                ml_sig_values_size = int(ml_length) * np.dtype(ml_sig_dtype).itemsize
+                n_poor_srcs_size = int(n_srcs) * np.dtype(ml_sig_dtype).itemsize
+                n_poor_dets_size = int(n_dets) * np.dtype(ml_sig_dtype).itemsize
                 self.ml_sig_values = shared_memory.SharedMemory(name='ml_sig_values', create=True, size=ml_sig_values_size)
                 self.n_poor_srcs = shared_memory.SharedMemory(name='n_poor_srcs', create=True,
                                                                 size=n_poor_srcs_size)
@@ -130,6 +130,7 @@ class NNSharedMemory:
         self.plot_ml_idx.close()
         self.plot_imu_idx.close()
         self.plot_wavelength.close()
+        self.plot_display_mode.close()
         self.power_calib_level.close()
         self.srcram.close()
         self.ml_sig_values.close()
@@ -146,6 +147,7 @@ class NNSharedMemory:
             self.plot_ml_idx.unlink()
             self.plot_imu_idx.unlink()
             self.plot_wavelength.unlink()
+            self.plot_display_mode.unlink()
             self.power_calib_level.unlink()
             self.srcram.unlink()
             self.ml_sig_values.unlink()

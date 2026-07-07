@@ -21,6 +21,7 @@ import matplotlib.colors as mcolors
 import zipfile
 import io
 import tempfile
+import serial
 
 from bokeh.layouts import column, row, Spacer, layout
 from bokeh.models import Button, ColumnDataSource, TextInput, Div, Range1d, DataRange1d, RadioButtonGroup, CheckboxGroup, ToggleButtonGroup, CheckboxButtonGroup, Select, LinearAxis
@@ -143,10 +144,10 @@ acc_source = ColumnDataSource(data=dict(x=np.zeros(buffer_size), acc_y=np.zeros(
 # p = figure(width=1000, height=400, y_range=DataRange1d(), x_range=Range1d(0, 10)) # Initial x-range
 p = figure(width=1000, height=400, x_range=Range1d(0, 10), y_range=Range1d(-1, 1)) # Start with initial range, will be dynamic
 p.xaxis.axis_label = "Time [s]"
-p.yaxis.axis_label = "Voltage [V]"
+p.yaxis.axis_label = "Delta OD"  # Default to Delta OD (display_mode=1)
 
 # Add primary line for voltage data
-l = p.line(x='x', y='y', source=source, line_width=2, color='blue', legend_label="Voltage")
+l = p.line(x='x', y='y', source=source, line_width=2, color='blue', legend_label="Signal")
 
 # Add secondary y-axis for accelerometer data with dynamic range
 p.extra_y_ranges = {"acc_range": Range1d(-1, 1)}  # Initial range, will be dynamic
@@ -164,6 +165,19 @@ doc = curdoc()
 
 # connect to shared memory
 sm = nn_shared_memory.NNSharedMemory(main=False)
+
+# Initialize serial connection for RPi status monitoring
+try:
+    ser = serial.Serial('/dev/serial0', baudrate=100000, timeout=0.1)
+    for i in range(5):
+        time.sleep(0.05)
+        ser.reset_input_buffer()
+    serial_connected = True
+    print("Serial connection established for RPi status monitoring")
+except Exception as e:
+    ser = None
+    serial_connected = False
+    print(f"Could not establish serial connection: {e}")
 
 # Variables to track previous state for transition detection in blocking_task
 prev_power_calib_status = False
@@ -436,7 +450,24 @@ def wavelength_callback(attr, old, new):
     selected_wavelength = new + 1
     sm.plot_wavelength.buf[:2] = struct.pack('H', selected_wavelength)
 
-# Callback for Delta OD CheckboxGroup
+# Callback for Display Mode RadioButtonGroup
+def display_mode_callback(attr, old, new):
+    # Update shared memory with the selected display mode
+    sm.plot_display_mode.buf[:2] = struct.pack('H', new)
+    
+    # Update y-axis label based on selection
+    if new == 0:
+        p.yaxis.axis_label = "Signal (V)"
+    elif new == 1:
+        p.yaxis.axis_label = "Delta OD"
+    elif new == 2:
+        p.yaxis.axis_label = "HbO (μM)"
+    elif new == 3:
+        p.yaxis.axis_label = "Hb (μM)"
+    
+    print(f"Display mode changed to: {['Raw Signal', 'Delta OD', 'HbO', 'Hb'][new]}")
+
+# Callback for Delta OD CheckboxGroup (deprecated - kept for backward compatibility)
 def delta_od_callback(attr, old, new):
     if new:
         sm.status_shm.buf[sm.STATUS_SHM_IDX['delta_OD']] = True
@@ -482,6 +513,11 @@ def get_disk_space():
 def update_memory_callback():
     memory_div.text = get_disk_space()
 
+def update_rpi_status(voltage, current, temperature, fan_speed):
+    """Updates RPi status display elements."""
+    rpi_status_line1.text = f"V:{voltage:.2f}V  I:{current:.0f}mA"
+    rpi_status_line2.text = f"T:{temperature:.1f}°C  Fan:{fan_speed:4d}RPM"
+
 def blocking_task():
     global prev_power_calib_status
     x0=0
@@ -518,7 +554,39 @@ def blocking_task():
                                                    n_poor_srcs, n_poor_dets, poor_snr_srcs_cds, poor_snr_dets_cds, plot_display_info))
                 time.sleep(0.5) # this gives time to update calibration part dynamically
         else:
-            time.sleep(0.001)
+            time.sleep(0.01)
+        
+        # Read RPi status from serial port
+        if serial_connected and ser is not None:
+            try:
+                if ser.in_waiting > 10:  # large part of a line already waiting
+                    linedata = ser.readline()
+                    if len(linedata) > 0:
+                        try:
+                            # Decode and validate the data
+                            decoded_line = linedata.decode('utf-8', errors='ignore').strip()
+                            if decoded_line and decoded_line[0] == '0':  # Check message id
+                                parts = decoded_line.split(',')
+                                # Validate we have enough parts (at least 5: message_id, voltage, current, temp, fan_speed)
+                                if len(parts) >= 5:
+                                    intdata = [int(part.strip()) for part in parts[:5]]
+                                    # Validate the data is within reasonable ranges
+                                    if 0 <= intdata[1] <= 4095 and 0 <= intdata[2] <= 4095 and 0 <= intdata[3] <= 4095 and 0 <= intdata[4] <= 500:
+                                        voltage = (10+47)/10 * 3.3/4095 * intdata[1]
+                                        current = 3.3/4095 * 1000 * intdata[2]
+                                        temperature = 437.227 - 0.46825*intdata[3]
+                                        fan_speed1 = intdata[4] * 30
+                                        # Additional validation: check computed values are reasonable
+                                        if 0 <= voltage <= 20 and 0 <= current <= 5000 and 0 <= temperature <= 100:
+                                            # Update UI with the new values
+                                            doc.add_next_tick_callback(partial(update_rpi_status, voltage, current, temperature, fan_speed1))
+                        except (ValueError, IndexError, UnicodeDecodeError):
+                            # Silently ignore malformed data - this is expected when syncing to data stream
+                            pass
+            except Exception as e:
+                # Only print unexpected errors
+                if "device disconnected" not in str(e):
+                    pass  # Silently ignore common serial errors
 
         prev_power_calib_status = current_power_calib_status
 
@@ -742,13 +810,30 @@ memory_div = Div(text=get_disk_space(), width=200, align='center')
 update_memory_button = Button(label="Refresh Memory", width=200, align='center')
 update_memory_button.on_event('button_click', update_memory_callback)
 
+# RPi Status display elements (two lines for stable layout)
+if serial_connected:
+    rpi_status_line1 = Div(text="V:--V  I:--mA", width=200, align='center', height=20)
+    rpi_status_line2 = Div(text="T:--°C  Fan:--RPM", width=200, align='center', height=20)
+else:
+    rpi_status_line1 = Div(text="<span style='color: red;'>Serial Not</span>", width=200, align='center', height=20)
+    rpi_status_line2 = Div(text="<span style='color: red;'>Connected</span>", width=200, align='center', height=20)
 
 
-# Add CheckboxGroup for Delta OD
+
+# Add CheckboxGroup for Delta OD (deprecated - use display_mode_radio instead)
 delta_od_checkbox = CheckboxGroup(
     labels=["Delta OD"], active=[], width=200, align="center"
 )
 delta_od_checkbox.on_change('active', delta_od_callback)
+
+# Add RadioButtonGroup for Display Mode
+display_mode_radio = RadioButtonGroup(
+    labels=["Raw Signal", "Delta OD", "HbO (μM)", "Hb (μM)"],
+    active=1,  # Default to Delta OD
+    width=200,
+    align="center"
+)
+display_mode_radio.on_change('active', display_mode_callback)
 
 # Add TextInput for Time Window Length
 time_window_label = Div(text="Time Window [s]:", width=100, align="end")
@@ -1144,21 +1229,27 @@ probe_graph.edge_renderer.data_source.selected.on_change('indices', edge_select_
 # put the buttons and plot in a layout and add to the document
 
 # button_panel = column(Spacer(height=100), button_set_date_time, button_run, button_stop,button_run_power_calib, button_stop_power_calib, Spacer(width=500))
-button_panel = column(
+# Build button panel with RPi status if serial is connected
+button_panel_elements = [
     Spacer(height=100),
+    rpi_status_line1,
+    rpi_status_line2,
+    Spacer(height=20),
     button_set_date_time,
     update_memory_button,
     memory_div,
     button_run,
     button_stop,
     button_enable_power_calib,
-    Spacer(height=20), # Add some space
+    Spacer(height=20),
     wavelength_radio_button_group,
-    delta_od_checkbox,
+    display_mode_radio,
     time_window_row,
     imu_select,
-    Spacer(width=500) # Keep the original spacer for alignment
-)
+    Spacer(width=500)
+]
+
+button_panel = column(*button_panel_elements)
 button_signal_level = Button(label="Signal level adjustment", width=200, align='center', disabled=True)
 button_run_power_calib = Button(label="Power Calibration", width=200, align='center', disabled=True)
 button_return = Button(label="Return", width=200, align='center', disabled=True)
