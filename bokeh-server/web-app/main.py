@@ -938,6 +938,9 @@ def upload_scc_callback():
         import subprocess
         import re
         
+        if not re.fullmatch(r"\d{2}-\d{2}-\d{2}", selected_date):
+            return
+        
         def upload_thread():
             try:
                 # Raspberry Pi Server connection details
