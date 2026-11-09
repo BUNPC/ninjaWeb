@@ -17,6 +17,8 @@ class NNSharedMemory:
                               ('sig_level_tuning', False),\
                               ('delta_OD', False),\
                               ('update_statemap_file', False),\
+                              ('noise_estimation', False),\
+                              ('send_lsl_data', True),\
                               ('shutdown', False)]
     STATUS_SHM_IDX = dict([ (key[0], idx) for idx, key in enumerate(STATUS_SHM_FIELDS_INIT) ])
     STATUS_SHM_SIZE = len(STATUS_SHM_FIELDS_INIT)
@@ -75,6 +77,20 @@ class NNSharedMemory:
             self.plot_display_mode = shared_memory.SharedMemory(name='plot_display_mode', create=True, size=2)
             self.plot_display_mode.buf[:2] = struct.pack('H', 1)  # Default to Delta OD
             self.power_calib_level = shared_memory.SharedMemory(name='power_calib_level', create=True, size=2)
+            self.path_length = shared_memory.SharedMemory(name='path_length', create=True, size=4)
+            self.path_length.buf[:4] = struct.pack('f', 1.0)  # Default path length = 1.0 cm
+            self.dpf = shared_memory.SharedMemory(name='dpf', create=True, size=4)
+            self.dpf.buf[:4] = struct.pack('f', 1.0)  # Default DPF = 1.0
+            self.lp_filter_enable = shared_memory.SharedMemory(name='lp_filter_enable', create=True, size=1)
+            self.lp_filter_enable.buf[0] = 0  # Default: disabled
+            self.lp_cutoff_freq = shared_memory.SharedMemory(name='lp_cutoff_freq', create=True, size=4)
+            self.lp_cutoff_freq.buf[:4] = struct.pack('f', 0.5)  # Default: 0.5 Hz
+            self.hp_filter_enable = shared_memory.SharedMemory(name='hp_filter_enable', create=True, size=1)
+            self.hp_filter_enable.buf[0] = 0  # Default: disabled
+            self.hp_cutoff_freq = shared_memory.SharedMemory(name='hp_cutoff_freq', create=True, size=4)
+            self.hp_cutoff_freq.buf[:4] = struct.pack('f', 0.01)  # Default: 0.01 Hz
+            self.baseline_cutoff_freq = shared_memory.SharedMemory(name='baseline_cutoff_freq', create=True, size=4)
+            self.baseline_cutoff_freq.buf[:4] = struct.pack('f', 0.032)  # Default: 0.032 Hz (alpha≈0.02 at 10Hz)
             self.srcram = shared_memory.SharedMemory(name='srcram', create=True, size=self.srcram_nbytes)
             # acq_params = parameter_parser.ParameterParser()
 
@@ -96,6 +112,13 @@ class NNSharedMemory:
             self.plot_wavelength = shared_memory.SharedMemory(name='plot_wavelength', create=False)
             self.plot_display_mode = shared_memory.SharedMemory(name='plot_display_mode', create=False)
             self.power_calib_level = shared_memory.SharedMemory(name='power_calib_level', create=False)
+            self.path_length = shared_memory.SharedMemory(name='path_length', create=False)
+            self.dpf = shared_memory.SharedMemory(name='dpf', create=False)
+            self.lp_filter_enable = shared_memory.SharedMemory(name='lp_filter_enable', create=False)
+            self.lp_cutoff_freq = shared_memory.SharedMemory(name='lp_cutoff_freq', create=False)
+            self.hp_filter_enable = shared_memory.SharedMemory(name='hp_filter_enable', create=False)
+            self.hp_cutoff_freq = shared_memory.SharedMemory(name='hp_cutoff_freq', create=False)
+            self.baseline_cutoff_freq = shared_memory.SharedMemory(name='baseline_cutoff_freq', create=False)
             self.srcram = shared_memory.SharedMemory(name='srcram', create=False)
             if parser:
                 ml_sig_dtype = np.int16
@@ -110,6 +133,14 @@ class NNSharedMemory:
                                                                 size=n_poor_dets_size)
                 self.plot_display_info = shared_memory.SharedMemory(name='plot_display_info', create=True,
                                                               size=6*np.dtype(ml_sig_dtype).itemsize)
+                # EMA buffer for low-pass filter (one float per channel)
+                ema_lp_size = int(ml_length) * np.dtype(np.float32).itemsize
+                self.ema_lp_buffer = shared_memory.SharedMemory(name='ema_lp_buffer', create=True, size=ema_lp_size)
+                # EMA buffer for high-pass filter (captures slow drift, one float per channel)
+                ema_hp_size = int(ml_length) * np.dtype(np.float32).itemsize
+                self.ema_hp_buffer = shared_memory.SharedMemory(name='ema_hp_buffer', create=True, size=ema_hp_size)
+                self.ema_lp_buffer = shared_memory.SharedMemory(name='ema_lp_buffer', create=False)
+                self.ema_hp_buffer = shared_memory.SharedMemory(name='ema_hp_buffer', create=False)
             else:
                 self.ml_sig_values = shared_memory.SharedMemory(name='ml_sig_values', create=False)
                 self.n_poor_srcs = shared_memory.SharedMemory(name='n_poor_srcs', create=False)
@@ -132,10 +163,19 @@ class NNSharedMemory:
         self.plot_wavelength.close()
         self.plot_display_mode.close()
         self.power_calib_level.close()
+        self.path_length.close()
+        self.dpf.close()
+        self.lp_filter_enable.close()
+        self.lp_cutoff_freq.close()
+        self.hp_filter_enable.close()
+        self.hp_cutoff_freq.close()
+        self.baseline_cutoff_freq.close()
         self.srcram.close()
         self.ml_sig_values.close()
         self.n_poor_srcs.close()
         self.n_poor_dets.close()
+        self.ema_lp_buffer.close()
+        self.ema_hp_buffer.close()
 
         if self.main:
             self.status_shm.unlink()
@@ -149,8 +189,17 @@ class NNSharedMemory:
             self.plot_wavelength.unlink()
             self.plot_display_mode.unlink()
             self.power_calib_level.unlink()
+            self.path_length.unlink()
+            self.dpf.unlink()
+            self.lp_filter_enable.unlink()
+            self.lp_cutoff_freq.unlink()
+            self.hp_filter_enable.unlink()
+            self.hp_cutoff_freq.unlink()
+            self.baseline_cutoff_freq.unlink()
             self.srcram.unlink()
             self.ml_sig_values.unlink()
             self.n_poor_srcs.unlink()
             self.n_poor_dets.unlink()
+            self.ema_lp_buffer.unlink()
+            self.ema_hp_buffer.unlink()
         

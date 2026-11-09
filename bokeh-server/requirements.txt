@@ -11,6 +11,7 @@ packaging==24.2
 pandas==2.2.3
 pillow==11.1.0
 pyparsing==3.2.3
+pyserial==3.5
 python-dateutil==2.9.0.post0
 pytz==2024.2
 PyYAML==6.0.2

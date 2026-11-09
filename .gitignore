@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Logs
+*.log
+
+# Large generated recon operator (~102 MB, exceeds GitHub's 100 MB file limit).
+# Regenerate with recon-app/build_W_cedalion.py, or copy it to the Pi.
+# See recon-app/README.md ("Raspberry Pi setup").
+recon-app/recon_operator_cedalion.npz

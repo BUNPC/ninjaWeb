@@ -6,6 +6,7 @@ import array
 import numpy as np
 import struct
 import parameter_parser
+import math
 import math_utils as mu
 import matplotlib.cm as cm
 import time
@@ -15,7 +16,43 @@ import glob
 from scipy.io import loadmat, savemat
 from get_extinctions import get_extinctions
 
+# Optional LSL (Lab Streaming Layer) integration for frame synchronization.
+# Only import the functions here; the outlet itself is created later, inside
+# parserLoop, because this module is imported in the parent process while the
+# parser runs in a forked child (liblsl's networking threads are not fork-safe).
+try:
+    from ninjanirs_lsl_sender import send_frame_count, init_outlet
+    LSL_AVAILABLE = True
+    print("LSL frame count sender module loaded")
+except ImportError as e:
+    LSL_AVAILABLE = False
+    print(f"LSL not available (pylsl not installed). Frame sync disabled. Error: {e}")
+except Exception as e:
+    LSL_AVAILABLE = False
+    print(f"LSL import failed: {e}")
+
+# Optional LSL data stream (transport test 1b) -- separate module, leaves the
+# frame-count sender above untouched. The outlet is created lazily on the first
+# send, inside the forked parser child (liblsl is not fork-safe).
+try:
+    from ninjanirs_lsl_data_sender import send_frame_data
+    LSL_DATA_AVAILABLE = True
+    print("LSL data sender module loaded")
+except Exception as e:
+    LSL_DATA_AVAILABLE = False
+    print(f"LSL data sender not available: {e}")
+
 def parserLoop(queue):
+
+    # Create the LSL outlet INSIDE this (forked) child process. liblsl's
+    # networking threads do not survive a fork, so an outlet created at import
+    # time in the parent would be discoverable but never deliver any samples.
+    if LSL_AVAILABLE:
+        try:
+            init_outlet()
+            print("LSL outlet created in parser process")
+        except Exception as e:
+            print(f"Failed to create LSL outlet in parser process: {e}")
 
     acq_params = parameter_parser.ParameterParser()
     ml_length = len(np.where(acq_params.meas_list[:, 3] == 1)[0])
@@ -48,10 +85,19 @@ def parserLoop(queue):
     ext_matrix_inv = np.linalg.inv(ext_matrix)
     print(f"Extinction matrix inverse calculated")
     
-    # Path length and DPF (differential path length factor)
-    # Assuming DPF = 1 and path length d = 1 cm for now
-    path_length = 1.0  # cm
-    dpf = 1.0
+    # Path length and DPF will be read from shared memory (updated by UI)
+    # Default values are set in nn_shared_memory.py: path_length=1.0 cm, dpf=1.0
+    
+    # Initialize EMA buffer for low-pass filter (one float per channel)
+    # Access as numpy array for easier manipulation
+    shared_arr_ema_lp = np.ndarray(ml_length, dtype=np.float32, buffer=sm.ema_lp_buffer.buf)
+    shared_arr_ema_lp[:] = 0.0  # Initialize to zero
+    print(f"Low-pass filter EMA buffer initialized ({ml_length} channels)")
+    
+    # Initialize EMA buffer for high-pass filter (captures slow drift)
+    shared_arr_ema_hp = np.ndarray(ml_length, dtype=np.float32, buffer=sm.ema_hp_buffer.buf)
+    shared_arr_ema_hp[:] = 0.0  # Initialize to zero
+    print(f"High-pass filter EMA buffer initialized ({ml_length} channels)")
 
     # initialise variables
     opt_power_level = []
@@ -60,6 +106,7 @@ def parserLoop(queue):
     src_power_low_high = []
     data_power = []
     n_samples = 0
+    frame_count = 0  # Frame counter for LSL synchronization
     while not sm.status_shm.buf[sm.STATUS_SHM_IDX['shutdown']]:
         if not sm.getStatus('power_calib'):
             # current_time = time.time()
@@ -95,6 +142,22 @@ def parserLoop(queue):
                     n_detb_active = struct.unpack("i", sm.SYS_STATUS.buf[:4])[0]
                     n_imu_boards = struct.unpack("i", sm.SYS_STATUS.buf[6:])[0]
                     data_ml, data_dark, data_organized_by_state, imu_data = bytes_to_timeseries(raw_bytes_packet, acq_params.srcram, acq_params.mapped_indices, acq_params.meas_list, n_detb_active, bool(sm.SYS_STATUS.buf[5]), bool(sm.SYS_STATUS.buf[4]), packet_length, n_imu_boards)
+                    
+                    # Send frame count to LSL for synchronization with other devices
+                    if LSL_AVAILABLE:
+                        try:
+                            send_frame_count(frame_count)
+                        except Exception as e:
+                            print(f"ERROR sending frame count to LSL: {e}")
+                    # Stream full parsed data over LSL -- only when the webpage
+                    # checkbox is on (send_lsl_data). The frame-count send above is
+                    # unconditional. Same frame_count, so ch1 lines up with the marker.
+                    if LSL_DATA_AVAILABLE and sm.status_shm.buf[sm.STATUS_SHM_IDX['send_lsl_data']]:
+                        try:
+                            send_frame_data(frame_count, data_ml, nominal_srate=1.0 / dt)
+                        except Exception as e:
+                            print(f"ERROR sending frame data to LSL: {e}")
+                    frame_count += 1
 
                     # imu_data can be None if no IMU boards are present or data not available
                     if imu_data is None:
@@ -148,13 +211,25 @@ def parserLoop(queue):
                         data_ml_mean = data_ml[-1:,:]
                         data_ml_mean = np.nan_to_num(data_ml_mean, nan=0.1)
                     else:
+                        # Calculate baseline alpha from cutoff frequency
+                        baseline_cutoff = struct.unpack('f', sm.baseline_cutoff_freq.buf[:4])[0]
+                        fs = 1.0 / dt  # Sampling rate
+                        if baseline_cutoff > 0:
+                            alpha_baseline = 1.0 - math.exp(-2.0 * math.pi * baseline_cutoff / fs)
+                        else:
+                            alpha_baseline = 0.0
+                        
+                        # Update baseline with calculated alpha
                         non_nan_mask = ~np.isnan(data_ml)
-                        data_ml_mean[non_nan_mask] = 0.98*data_ml_mean[non_nan_mask]+0.02*data_ml[non_nan_mask]
+                        data_ml_mean[non_nan_mask] = (1.0 - alpha_baseline) * data_ml_mean[non_nan_mask] + alpha_baseline * data_ml[non_nan_mask]
                     n_samples = n_samples+1
                     if selected_wavelenth == 2:
                         ml_idx = ml_idx+ml_length
                     sig_val = float(data_ml[:,ml_idx][0])
                     sig_mean = float(data_ml_mean[:,ml_idx][0])
+                    
+                    # Get the base ml_idx for EMA buffer indexing
+                    base_ml_idx = ml_idx if selected_wavelenth == 1 else ml_idx - ml_length
                     
                     # Get display mode from shared memory
                     display_mode = struct.unpack('H', sm.plot_display_mode.buf[:2])[0]
@@ -163,11 +238,63 @@ def parserLoop(queue):
                     if display_mode == 0:  # Raw Signal
                         display_value = sig_val
                     elif display_mode == 1:  # Delta OD
+                        # Calculate Delta OD first
                         if sig_mean > 0:
-                            sig = -np.log(sig_val/sig_mean)
-                            display_value = sig.item()
+                            delta_od = -np.log(sig_val/sig_mean)
+                            delta_od_value = float(delta_od.item())
                         else:
-                            display_value = 0.0
+                            delta_od_value = 0.0
+                        
+                        # Apply filters to Delta OD (not raw signal)
+                        # Calculate sampling frequency from dt
+                        fs = 1.0 / dt  # Sampling rate in Hz (800/n_states)
+                        
+                        # Check filter enable flags
+                        hp_filter_enabled = sm.hp_filter_enable.buf[0] != 0
+                        lp_filter_enabled = sm.lp_filter_enable.buf[0] != 0
+                        
+                        # Start with unfiltered Delta OD
+                        filtered_delta_od = delta_od_value
+                        
+                        # Apply high-pass filter if enabled (removes slow drift from Delta OD)
+                        if hp_filter_enabled:
+                            hp_cutoff = struct.unpack('f', sm.hp_cutoff_freq.buf[:4])[0]
+                            
+                            if hp_cutoff > 0:
+                                alpha_hp = 1.0 - math.exp(-2.0 * math.pi * hp_cutoff / fs)
+                            else:
+                                alpha_hp = 0.0
+                            
+                            # Initialize EMA if first sample
+                            if shared_arr_ema_hp[base_ml_idx] == 0.0 and n_samples == 0:
+                                shared_arr_ema_hp[base_ml_idx] = delta_od_value
+                            
+                            # Update slow EMA (captures low-frequency drift in Delta OD)
+                            shared_arr_ema_hp[base_ml_idx] = alpha_hp * delta_od_value + (1.0 - alpha_hp) * shared_arr_ema_hp[base_ml_idx]
+                            
+                            # High-pass: subtract the slow drift from Delta OD
+                            filtered_delta_od = delta_od_value - shared_arr_ema_hp[base_ml_idx]
+                        
+                        # Apply low-pass filter if enabled (smooths Delta OD)
+                        if lp_filter_enabled:
+                            lp_cutoff = struct.unpack('f', sm.lp_cutoff_freq.buf[:4])[0]
+                            
+                            if lp_cutoff > 0:
+                                alpha_lp = 1.0 - math.exp(-2.0 * math.pi * lp_cutoff / fs)
+                            else:
+                                alpha_lp = 0.0
+                            
+                            # Initialize EMA if first sample
+                            if shared_arr_ema_lp[base_ml_idx] == 0.0 and n_samples == 0:
+                                shared_arr_ema_lp[base_ml_idx] = filtered_delta_od
+                            
+                            # Apply EMA to Delta OD (may already be HP filtered)
+                            shared_arr_ema_lp[base_ml_idx] = alpha_lp * filtered_delta_od + (1.0 - alpha_lp) * shared_arr_ema_lp[base_ml_idx]
+                            
+                            # Use smoothed Delta OD
+                            filtered_delta_od = shared_arr_ema_lp[base_ml_idx]
+                        
+                        display_value = filtered_delta_od
                     elif display_mode in [2, 3]:  # HbO or Hb
                         try:
                             # Get the base ml_idx (without wavelength offset)
@@ -182,6 +309,68 @@ def parserLoop(queue):
                             # Calculate optical density for both wavelengths
                             od_wl1 = -np.log(sig_val_wl1 / sig_mean_wl1) if sig_mean_wl1 > 0 else 0
                             od_wl2 = -np.log(sig_val_wl2 / sig_mean_wl2) if sig_mean_wl2 > 0 else 0
+                            
+                            # Apply filters to OD if enabled (same logic as Delta OD mode)
+                            hp_filter_enabled = sm.hp_filter_enable.buf[0] != 0
+                            lp_filter_enabled = sm.lp_filter_enable.buf[0] != 0
+                            
+                            if hp_filter_enabled or lp_filter_enabled:
+                                # Calculate sampling frequency
+                                fs = 1.0 / dt
+                                
+                                # Filter wavelength 1 OD
+                                filtered_od_wl1 = od_wl1
+                                if hp_filter_enabled:
+                                    hp_cutoff = struct.unpack('f', sm.hp_cutoff_freq.buf[:4])[0]
+                                    if hp_cutoff > 0:
+                                        alpha_hp = 1.0 - math.exp(-2.0 * math.pi * hp_cutoff / fs)
+                                    else:
+                                        alpha_hp = 0.0
+                                    
+                                    if shared_arr_ema_hp[base_ml_idx] == 0.0 and n_samples == 0:
+                                        shared_arr_ema_hp[base_ml_idx] = od_wl1
+                                    
+                                    shared_arr_ema_hp[base_ml_idx] = alpha_hp * od_wl1 + (1.0 - alpha_hp) * shared_arr_ema_hp[base_ml_idx]
+                                    filtered_od_wl1 = od_wl1 - shared_arr_ema_hp[base_ml_idx]
+                                
+                                if lp_filter_enabled:
+                                    lp_cutoff = struct.unpack('f', sm.lp_cutoff_freq.buf[:4])[0]
+                                    if lp_cutoff > 0:
+                                        alpha_lp = 1.0 - math.exp(-2.0 * math.pi * lp_cutoff / fs)
+                                    else:
+                                        alpha_lp = 0.0
+                                    
+                                    if shared_arr_ema_lp[base_ml_idx] == 0.0 and n_samples == 0:
+                                        shared_arr_ema_lp[base_ml_idx] = filtered_od_wl1
+                                    
+                                    shared_arr_ema_lp[base_ml_idx] = alpha_lp * filtered_od_wl1 + (1.0 - alpha_lp) * shared_arr_ema_lp[base_ml_idx]
+                                    filtered_od_wl1 = shared_arr_ema_lp[base_ml_idx]
+                                
+                                # Filter wavelength 2 OD
+                                filtered_od_wl2 = od_wl2
+                                wl2_idx = base_ml_idx + ml_length
+                                
+                                if hp_filter_enabled:
+                                    if shared_arr_ema_hp[wl2_idx] == 0.0 and n_samples == 0:
+                                        shared_arr_ema_hp[wl2_idx] = od_wl2
+                                    
+                                    shared_arr_ema_hp[wl2_idx] = alpha_hp * od_wl2 + (1.0 - alpha_hp) * shared_arr_ema_hp[wl2_idx]
+                                    filtered_od_wl2 = od_wl2 - shared_arr_ema_hp[wl2_idx]
+                                
+                                if lp_filter_enabled:
+                                    if shared_arr_ema_lp[wl2_idx] == 0.0 and n_samples == 0:
+                                        shared_arr_ema_lp[wl2_idx] = filtered_od_wl2
+                                    
+                                    shared_arr_ema_lp[wl2_idx] = alpha_lp * filtered_od_wl2 + (1.0 - alpha_lp) * shared_arr_ema_lp[wl2_idx]
+                                    filtered_od_wl2 = shared_arr_ema_lp[wl2_idx]
+                                
+                                # Use filtered OD values
+                                od_wl1 = filtered_od_wl1
+                                od_wl2 = filtered_od_wl2
+                            
+                            # Read path length and DPF from shared memory
+                            path_length = struct.unpack('f', sm.path_length.buf[:4])[0]
+                            dpf = struct.unpack('f', sm.dpf.buf[:4])[0]
                             
                             # Calculate concentration changes using Modified Beer-Lambert Law
                             od_vector = np.array([od_wl1, od_wl2])
@@ -228,6 +417,7 @@ def parserLoop(queue):
                 if not sm.status_shm.buf[sm.STATUS_SHM_IDX['run']]:
                     if sm.status_shm.buf[sm.STATUS_SHM_IDX['update_statemap_file']]:
                         n_samples = 0
+                        frame_count = 0  # Reset frame counter when restarting data collection
                         sm.status_shm.buf[sm.STATUS_SHM_IDX['update_statemap_file']] = False
                         # if isinstance(data_power, np.ndarray):
                         #     statemap_folder = os.path.join('..', 'meas', datetime.datetime.now().strftime('%y-%m-%d'))
@@ -409,64 +599,167 @@ def parserLoop(queue):
                 os.makedirs(data_dir)
             file_path = os.path.join(data_dir, 'statemap_additions.mat')
             savemat(file_path, mat_data)
+            noise_estimation_done = False
             while True:
-                if sm.getStatus('raw_rbuf_wr_idx') != sm.getStatus('raw_rbuf_rd_idx'):
-                    print('inside signal level adjustment')
-                if not sm.status_shm.buf[sm.STATUS_SHM_IDX['sig_level_tuning']]:
-                    break
-                si = sm.status_shm.buf[sm.STATUS_SHM_IDX['raw_rbuf_rd_idx']] % sm.RAW_RBUF_SLOTS * sm.RAW_RBUF_SLOT_SIZE
-                se = si + sm.RAW_RBUF_SLOT_SIZE
-                sm.status_shm.buf[sm.STATUS_SHM_IDX['raw_rbuf_rd_idx']] = (sm.status_shm.buf[sm.STATUS_SHM_IDX[
-                    'raw_rbuf_rd_idx']] + 1) % sm.RAW_RBUF_SLOTS
-                raw_bytes_packet_temp = get_n_frames(sm, acq_params, packet_length, n_states, 1)
-                raw_bytes_packet = get_n_frames(sm, acq_params, packet_length,n_states, 2)
-                n_detb_active = struct.unpack("i", sm.SYS_STATUS.buf[:4])[0]
-                n_imu_boards = struct.unpack("i", sm.SYS_STATUS.buf[6:])[0]
-                data_ml, data_dark_temp, data_organized_by_state, imu_data = bytes_to_timeseries(raw_bytes_packet, acq_params.srcram,
-                                                                                       acq_params.mapped_indices,
-                                                                                       acq_params.meas_list, n_detb_active,
-                                                                                       bool(sm.SYS_STATUS.buf[5]),
-                                                                                       bool(sm.SYS_STATUS.buf[4]),
-                                                                                       packet_length,
-                                                                                       n_imu_boards)
+                # Noise Estimation - Run once if flag is set
+                if sm.status_shm.buf[sm.STATUS_SHM_IDX['noise_estimation']]:
+                    if not noise_estimation_done:
+                        print('Starting Noise Estimation - Collecting 10 frames...')
+                        dt = n_states / 800
+                        n_frames_to_collect = 10
+                    
+                        # Collect 10 frames in a loop
+                        data_ml_frames = []
+                        for i_frame in range(n_frames_to_collect):
+                            raw_bytes_packet_noise = get_n_frames(sm, acq_params, packet_length, n_states, 1)
+                            n_detb_active = struct.unpack("i", sm.SYS_STATUS.buf[:4])[0]
+                            n_imu_boards = struct.unpack("i", sm.SYS_STATUS.buf[6:])[0]
+                            data_ml_frame, data_dark_temp_frame, data_organized_by_state_frame, imu_data_frame = bytes_to_timeseries(
+                                raw_bytes_packet_noise, acq_params.srcram,
+                                acq_params.mapped_indices,
+                                acq_params.meas_list, n_detb_active,
+                                bool(sm.SYS_STATUS.buf[5]),
+                                bool(sm.SYS_STATUS.buf[4]),
+                                packet_length,
+                                n_imu_boards)
+                            data_ml_frames.append(data_ml_frame)
+                        
+                        # Stack all frames into single array (n_frames, n_channels)
+                        data_ml_noise = np.vstack(data_ml_frames)
+                        
+                        # Calculate noise statistics (std/mean) for each channel
+                        noise_mean = np.nanmean(data_ml_noise, axis=0)
+                        noise_std = np.nanstd(data_ml_noise, axis=0)
+                        noise_snr = noise_std / noise_mean  # std/mean ratio
+                        
+                        # Calculate average noise across both wavelengths for display
+                        noise_snr_wl1 = noise_snr[lst1]
+                        noise_snr_wl2 = noise_snr[lst2]
+                        noise_snr_avg = (noise_snr_wl1 + noise_snr_wl2) / 2
+                        
+                        # Map noise levels to color indices for probe display
+                        # Similar to signal level adjustment, but for noise (low noise = good, high noise = bad)
+                        ml_noise_values = np.ones(len(lst1), dtype=np.int16)
+                        
+                        # Define noise thresholds (these can be adjusted)
+                        noise_threshold_low = 0.01   # Good: SNR < 1% is excellent
+                        noise_threshold_high = 0.10  # Bad: SNR > 10% is poor
+                        
+                        # Map noise to color scale using similar dB approach as signal level
+                        # Convert SNR ratio to dB-like scale: -20*log10(snr)
+                        # Higher SNR (more noise) -> higher dB value -> hotter color
+                        for i_ml in range(len(lst1)):
+                            snr_val = noise_snr_avg[i_ml]
+                            if np.isnan(snr_val):
+                                ml_noise_values[i_ml] = 1  # Default to good if NaN
+                            elif snr_val < noise_threshold_low:
+                                ml_noise_values[i_ml] = 1  # Good channels (low noise)
+                            elif snr_val > noise_threshold_high:
+                                ml_noise_values[i_ml] = 2  # Very noisy channels (flag as problematic)
+                            else:
+                                # Map to color scale: 0.01 to 0.10 SNR maps to color indices
+                                # Convert to dB-like scale
+                                snr_db = -20 * np.log10(max(snr_val, 1e-6))  # Prevent log(0)
+                                # Map -20dB (snr=0.1) to 20dB (snr=0.01) onto 80 color indices
+                                # -20dB = worst (index 1), 20dB = best (index 80)
+                                i_col = int(np.ceil((snr_db + 20) * cm_lookup_table.shape[0] / 40))
+                                i_col = max(1, min(i_col, cm_lookup_table.shape[0]))
+                                ml_noise_values[i_ml] = -i_col
+                        
+                        # Copy noise values to shared memory for GUI display
+                        np.copyto(shared_arr_ml_sig, ml_noise_values)
+                        
+                        # Save noise estimation results
+                        noise_data_dir = os.path.join('..', 'meas', 'tmp_runtime_data')
+                        if not os.path.exists(noise_data_dir):
+                            os.makedirs(noise_data_dir)
+                        noise_file_path = os.path.join(noise_data_dir, 'noise_estimation.mat')
+                        
+                        noise_data = {
+                            'noise_mean': noise_mean,
+                            'noise_std': noise_std,
+                            'noise_snr': noise_snr,
+                            'noise_snr_avg': noise_snr_avg,
+                            'n_frames': n_frames_to_collect,
+                            'duration_sec': n_frames_to_collect * dt
+                        }
+                        savemat(noise_file_path, noise_data)
+                        
+                        print(f'Noise estimation complete: {n_frames_to_collect} frames ({n_frames_to_collect * dt:.2f} seconds)')
+                        print(f'Results saved to: {noise_file_path}')
+                        print(f'Average SNR (std/mean) across wavelengths: {np.nanmean(noise_snr_avg):.6f}')
+                        print(f'SNR range: min={np.nanmin(noise_snr_avg):.6f}, max={np.nanmax(noise_snr_avg):.6f}')
+                        
+                        # Reset noise estimation done flag - keep noise_estimation flag True to stay in waiting mode
+                        # User must press Signal Level Adjustment button to reset noise_estimation flag and continue
+                        noise_estimation_done = True
+                        print('Noise estimation complete. Press Signal Level Adjustment to continue.')
+                        # Don't break - let it continue to else block which will sleep and wait
+                    else:
+                        time.sleep(0.1)  # Sleep briefly to avoid busy waiting
+                else:
+                
+                    if sm.getStatus('raw_rbuf_wr_idx') != sm.getStatus('raw_rbuf_rd_idx'):
+                        print('inside signal level adjustment')
+                    if not sm.status_shm.buf[sm.STATUS_SHM_IDX['sig_level_tuning']]:
+                        break
+                    si = sm.status_shm.buf[sm.STATUS_SHM_IDX['raw_rbuf_rd_idx']] % sm.RAW_RBUF_SLOTS * sm.RAW_RBUF_SLOT_SIZE
+                    se = si + sm.RAW_RBUF_SLOT_SIZE
+                    sm.status_shm.buf[sm.STATUS_SHM_IDX['raw_rbuf_rd_idx']] = (sm.status_shm.buf[sm.STATUS_SHM_IDX[
+                        'raw_rbuf_rd_idx']] + 1) % sm.RAW_RBUF_SLOTS
+                    raw_bytes_packet_temp = get_n_frames(sm, acq_params, packet_length, n_states, 1)
+                    raw_bytes_packet = get_n_frames(sm, acq_params, packet_length,n_states, 2)
+                    n_detb_active = struct.unpack("i", sm.SYS_STATUS.buf[:4])[0]
+                    n_imu_boards = struct.unpack("i", sm.SYS_STATUS.buf[6:])[0]
+                    data_ml, data_dark_temp, data_organized_by_state, imu_data = bytes_to_timeseries(raw_bytes_packet, acq_params.srcram,
+                                                                                        acq_params.mapped_indices,
+                                                                                        acq_params.meas_list, n_detb_active,
+                                                                                        bool(sm.SYS_STATUS.buf[5]),
+                                                                                        bool(sm.SYS_STATUS.buf[4]),
+                                                                                        packet_length,
+                                                                                        n_imu_boards)
 
-                data_sig = np.nanmean(data_ml, axis=0)
+                    data_sig = np.nanmean(data_ml, axis=0)
 
-                # Plot saturated and poor SNR channels
-                lsth = np.where((data_sig[lst1] > threshHigh) | (data_sig[lst2] > threshHigh))[0]
-                lstl = np.where((data_sig[lst1] < threshLow) | (data_sig[lst2] < threshLow))[0]
+                    # Plot saturated and poor SNR channels
+                    lsth = np.where((data_sig[lst1] > threshHigh) | (data_sig[lst2] > threshHigh))[0]
+                    lstl = np.where((data_sig[lst1] < threshLow) | (data_sig[lst2] < threshLow))[0]
 
-                lsth1 = np.where(data_sig[lst1] > threshHigh)[0]
-                lstl1 = np.where(data_sig[lst1] < threshLow)[0]
+                    lsth1 = np.where(data_sig[lst1] > threshHigh)[0]
+                    lstl1 = np.where(data_sig[lst1] < threshLow)[0]
 
-                lsth2 = np.where(data_sig[lst2] > threshHigh)[0]
-                lstl2 = np.where(data_sig[lst2] < threshLow)[0]
+                    lsth2 = np.where(data_sig[lst2] > threshHigh)[0]
+                    lstl2 = np.where(data_sig[lst2] < threshLow)[0]
 
-                arr_lengths = np.array([len(lsth), len(lsth1), len(lsth2), len(lstl), len(lstl1), len(lstl2)])
+                    arr_lengths = np.array([len(lsth), len(lsth1), len(lsth2), len(lstl), len(lstl1), len(lstl2)])
 
-                ml_idx_sat = lst1[lsth]
-                ml_sig_values = np.ones(len(lst1), dtype=np.int16)
-                ml_sig_values[ml_idx_sat] = 2
-                n_poor_srcs = np.zeros(n_srcs, dtype=np.int16)
-                n_poor_dets = np.zeros(n_dets, dtype=np.int16)
+                    ml_idx_sat = lst1[lsth]
+                    ml_sig_values = np.ones(len(lst1), dtype=np.int16)
+                    ml_sig_values[ml_idx_sat] = 2
+                    n_poor_srcs = np.zeros(n_srcs, dtype=np.int16)
+                    n_poor_dets = np.zeros(n_dets, dtype=np.int16)
 
-                lst_tmp1 = lst1[lstl]
-                lst_tmp2 = lst2[lstl]
+                    lst_tmp1 = lst1[lstl]
+                    lst_tmp2 = lst2[lstl]
 
-                for i_ml in range(len(lstl)):
-                    n_poor_srcs[int(acq_params.meas_list[lst_tmp1[i_ml],0])-1] += 1
-                    n_poor_dets[int(acq_params.meas_list[lst_tmp1[i_ml],1])-1] += 1
-                    i_col = int(np.ceil((20 * np.log10(max(min(min(data_sig[lst_tmp1[i_ml]], data_sig[lst_tmp2[i_ml]]), 1e-2), 1e-4)) + 81) * cm_lookup_table.shape[0] / 41))
-                    ml_sig_values[lstl[i_ml]] = -i_col
-                # print('ml_sig_values = ', ml_sig_values)
+                    for i_ml in range(len(lstl)):
+                        n_poor_srcs[int(acq_params.meas_list[lst_tmp1[i_ml],0])-1] += 1
+                        n_poor_dets[int(acq_params.meas_list[lst_tmp1[i_ml],1])-1] += 1
+                        i_col = int(np.ceil((20 * np.log10(max(min(min(data_sig[lst_tmp1[i_ml]], data_sig[lst_tmp2[i_ml]]), 1e-2), 1e-4)) + 81) * cm_lookup_table.shape[0] / 41))
+                        ml_sig_values[lstl[i_ml]] = -i_col
+                    # print('ml_sig_values = ', ml_sig_values)
 
-                np.copyto(shared_arr_ml_sig, ml_sig_values)
-                np.copyto(shared_arr_n_poor_srcs, n_poor_srcs)
-                np.copyto(shared_arr_n_poor_dets, n_poor_dets)
-                np.copyto(shared_arr_plot_disp_info, arr_lengths)
-                sm.status_shm.buf[sm.STATUS_SHM_IDX['disp_rbuf_wr_idx']] = (sm.status_shm.buf[sm.STATUS_SHM_IDX[
-                    'disp_rbuf_wr_idx']] + 1) % sm.DISP_RBUF_SIZE
-                time.sleep(0.0001)
+                    np.copyto(shared_arr_ml_sig, ml_sig_values)
+                    np.copyto(shared_arr_n_poor_srcs, n_poor_srcs)
+                    np.copyto(shared_arr_n_poor_dets, n_poor_dets)
+                    np.copyto(shared_arr_plot_disp_info, arr_lengths)
+                    sm.status_shm.buf[sm.STATUS_SHM_IDX['disp_rbuf_wr_idx']] = (sm.status_shm.buf[sm.STATUS_SHM_IDX[
+                        'disp_rbuf_wr_idx']] + 1) % sm.DISP_RBUF_SIZE
+                    noise_estimation_done = False
+                    time.sleep(0.0001)
+            
+            # Reset noise estimation done flag when exiting signal level adjustment
+            noise_estimation_done = False
 
     # clean up when shutting down
     sm.close()

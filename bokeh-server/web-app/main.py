@@ -379,6 +379,7 @@ def button_stop_callback():
 def button_enable_power_calib_callback():
     button_signal_level.disabled = False
     button_run_power_calib.disabled = False
+    button_noise_estimation.disabled = False
     button_return.disabled = False
     power_calib_status_div.text = "<span style='color: red;'>Press power calibration button to start power calibration</span>"  # Change color when stopped
 
@@ -387,7 +388,9 @@ def button_signal_level_callback():
     if not sm.status_shm.buf[sm.STATUS_SHM_IDX['power_calib']]:
         sm.status_shm.buf[sm.STATUS_SHM_IDX['sig_level_tuning']] = True
         sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = True
+        sm.status_shm.buf[sm.STATUS_SHM_IDX['noise_estimation']] = False  # Reset noise estimation flag to exit waiting mode
         button_signal_level.button_type = "success"
+        button_noise_estimation.button_type = "default"
         power_calib_status_div.text = "<span style='color: green;'>Signal Level Adjustment active.</span>"
     # sm.status_shm.buf[sm.STATUS_SHM_IDX['sig_level_tuning']] = True
     # sm.status_shm.buf[sm.STATUS_SHM_IDX['power_calib']] = False
@@ -412,13 +415,23 @@ def button_return_callback():
     if not sm.status_shm.buf[sm.STATUS_SHM_IDX['power_calib']]:
         sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = False
         sm.status_shm.buf[sm.STATUS_SHM_IDX['sig_level_tuning']] = False
+        sm.status_shm.buf[sm.STATUS_SHM_IDX['noise_estimation']] = False
         button_run_power_calib.label = "Power Calibration"
         button_run_power_calib.button_type = "default"
         button_signal_level.button_type = "default"
+        button_noise_estimation.button_type = "default"
         power_calib_status_div.text = "<span style='color: green;'></span>"
         button_signal_level.disabled = True
         button_run_power_calib.disabled = True
+        button_noise_estimation.disabled = True
         button_return.disabled = True
+
+def button_noise_estimation_callback():
+    if not sm.status_shm.buf[sm.STATUS_SHM_IDX['power_calib']]:
+        sm.status_shm.buf[sm.STATUS_SHM_IDX['noise_estimation']] = True
+        button_noise_estimation.button_type = "success"
+        button_signal_level.button_type = "default"
+        power_calib_status_div.text = "<span style='color: green;'>Noise Estimation enabled. Press Signal Level Adjustment to start.</span>"
     # sm.status_shm.buf[sm.STATUS_SHM_IDX['sig_level_tuning']] = False
     # sm.status_shm.buf[sm.STATUS_SHM_IDX['power_calib']] = False
     # sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = False # Activating this mode stops others
@@ -710,8 +723,11 @@ def update_power_calib_plot_safe(plot, edge_data_source, label_data_source, node
     lstl1 = plot_display_info[4]
     lstl2 = plot_display_info[5]
 
-    # Create the title string using an f-string
-    title_text = f"#Sat={lsth} ({lsth1}|{lsth2}) #Poor={lstl} ({lstl1}|{lstl2})"
+    # Create the title string - show "Noise Estimation" during noise estimation, otherwise show signal stats
+    if sm.status_shm.buf[sm.STATUS_SHM_IDX['noise_estimation']]:
+        title_text = "Noise Estimation"
+    else:
+        title_text = f"#Sat={lsth} ({lsth1}|{lsth2}) #Poor={lstl} ({lstl1}|{lstl2})"
 
     # Set the plot title
     plot.title.text = title_text
@@ -834,6 +850,162 @@ display_mode_radio = RadioButtonGroup(
     align="center"
 )
 display_mode_radio.on_change('active', display_mode_callback)
+
+# Add TextInput for Path Length
+path_length_label = Div(text="Path Length [cm]:", width=100, align="end")
+path_length_input = TextInput(value="1.0", width=100)
+
+def path_length_callback(attr, old, new):
+    """Callback for path length input"""
+    try:
+        path_length_value = float(new)
+        if path_length_value > 0:
+            sm.path_length.buf[:4] = struct.pack('f', path_length_value)
+            print(f"Path length updated to: {path_length_value} cm")
+        else:
+            print("Path length must be positive")
+    except ValueError:
+        print(f"Invalid path length value: {new}")
+
+path_length_input.on_change('value', path_length_callback)
+path_length_row = row(path_length_label, path_length_input, width=200, align="center")
+
+# Add TextInput for DPF (Differential Path Length Factor)
+dpf_label = Div(text="DPF:", width=100, align="end")
+dpf_input = TextInput(value="1.0", width=100)
+
+def dpf_callback(attr, old, new):
+    """Callback for DPF input"""
+    try:
+        dpf_value = float(new)
+        if dpf_value > 0:
+            sm.dpf.buf[:4] = struct.pack('f', dpf_value)
+            print(f"DPF updated to: {dpf_value}")
+        else:
+            print("DPF must be positive")
+    except ValueError:
+        print(f"Invalid DPF value: {new}")
+
+dpf_input.on_change('value', dpf_callback)
+dpf_row = row(dpf_label, dpf_input, width=200, align="center")
+
+# Add CheckboxGroup for Low-Pass Filter
+lp_filter_checkbox = CheckboxGroup(
+    labels=["Enable LP Filter"], active=[], width=200, align="center"
+)
+
+def lp_filter_enable_callback(attr, old, new):
+    """Callback for LP filter enable checkbox"""
+    try:
+        if 0 in new:  # Checkbox is checked
+            sm.lp_filter_enable.buf[0] = 1
+            print("Low-pass filter enabled")
+        else:  # Checkbox is unchecked
+            sm.lp_filter_enable.buf[0] = 0
+            print("Low-pass filter disabled")
+    except Exception as e:
+        print(f"Error in LP filter enable callback: {e}")
+
+lp_filter_checkbox.on_change('active', lp_filter_enable_callback)
+
+# Add TextInput for LP Cutoff Frequency
+lp_cutoff_label = Div(text="LP Cutoff [Hz]:", width=100, align="end")
+lp_cutoff_input = TextInput(value="0.5", width=100)
+
+def lp_cutoff_callback(attr, old, new):
+    """Callback for LP cutoff frequency input"""
+    try:
+        cutoff_value = float(new)
+        if cutoff_value >= 0:
+            sm.lp_cutoff_freq.buf[:4] = struct.pack('f', cutoff_value)
+            print(f"LP cutoff frequency updated to: {cutoff_value} Hz")
+        else:
+            print("LP cutoff must be non-negative")
+    except ValueError:
+        print(f"Invalid LP cutoff value: {new}")
+
+lp_cutoff_input.on_change('value', lp_cutoff_callback)
+lp_cutoff_row = row(lp_cutoff_label, lp_cutoff_input, width=200, align="center")
+
+# Add CheckboxGroup for High-Pass Filter
+hp_filter_checkbox = CheckboxGroup(
+    labels=["Enable HP Filter"], active=[], width=200, align="center"
+)
+
+def hp_filter_enable_callback(attr, old, new):
+    """Callback for HP filter enable checkbox"""
+    try:
+        if 0 in new:  # Checkbox is checked
+            sm.hp_filter_enable.buf[0] = 1
+            print("High-pass filter enabled")
+        else:  # Checkbox is unchecked
+            sm.hp_filter_enable.buf[0] = 0
+            print("High-pass filter disabled")
+    except Exception as e:
+        print(f"Error in HP filter enable callback: {e}")
+
+hp_filter_checkbox.on_change('active', hp_filter_enable_callback)
+
+# Add CheckboxGroup for LSL data streaming.
+# The frame-count stream (ninjaNIRS_FrameCount) is ALWAYS sent; this only toggles
+# the heavier per-channel data stream (ninjaNIRS_Data) used for image reconstruction.
+lsl_data_checkbox = CheckboxGroup(
+    labels=["Stream data (LSL)"],
+    active=[0] if sm.status_shm.buf[sm.STATUS_SHM_IDX['send_lsl_data']] else [],
+    width=200, align="center"
+)
+
+def lsl_data_stream_callback(attr, old, new):
+    """Toggle the ninjaNIRS_Data LSL stream (frame-count stream is unaffected)."""
+    try:
+        if 0 in new:  # checked
+            sm.status_shm.buf[sm.STATUS_SHM_IDX['send_lsl_data']] = 1
+            print("LSL data streaming enabled")
+        else:         # unchecked
+            sm.status_shm.buf[sm.STATUS_SHM_IDX['send_lsl_data']] = 0
+            print("LSL data streaming disabled")
+    except Exception as e:
+        print(f"Error in LSL data stream callback: {e}")
+
+lsl_data_checkbox.on_change('active', lsl_data_stream_callback)
+
+# Add TextInput for HP Cutoff Frequency
+hp_cutoff_label = Div(text="HP Cutoff [Hz]:", width=100, align="end")
+hp_cutoff_input = TextInput(value="0.01", width=100)
+
+def hp_cutoff_callback(attr, old, new):
+    """Callback for HP cutoff frequency input"""
+    try:
+        cutoff_value = float(new)
+        if cutoff_value >= 0:
+            sm.hp_cutoff_freq.buf[:4] = struct.pack('f', cutoff_value)
+            print(f"HP cutoff frequency updated to: {cutoff_value} Hz")
+        else:
+            print("HP cutoff must be non-negative")
+    except ValueError:
+        print(f"Invalid HP cutoff value: {new}")
+
+hp_cutoff_input.on_change('value', hp_cutoff_callback)
+hp_cutoff_row = row(hp_cutoff_label, hp_cutoff_input, width=200, align="center")
+
+# Add TextInput for Baseline Cutoff Frequency
+baseline_cutoff_label = Div(text="Baseline Cutoff [Hz]:", width=100, align="end")
+baseline_cutoff_input = TextInput(value="0.032", width=100)
+
+def baseline_cutoff_callback(attr, old, new):
+    """Callback for baseline cutoff frequency input"""
+    try:
+        cutoff_value = float(new)
+        if cutoff_value >= 0:
+            sm.baseline_cutoff_freq.buf[:4] = struct.pack('f', cutoff_value)
+            print(f"Baseline cutoff frequency set to: {cutoff_value} Hz")
+        else:
+            print("Baseline cutoff frequency must be non-negative")
+    except ValueError:
+        print(f"Invalid baseline cutoff frequency: {new}")
+
+baseline_cutoff_input.on_change('value', baseline_cutoff_callback)
+baseline_cutoff_row = row(baseline_cutoff_label, baseline_cutoff_input, width=200, align="center")
 
 # Add TextInput for Time Window Length
 time_window_label = Div(text="Time Window [s]:", width=100, align="end")
@@ -1244,18 +1416,28 @@ button_panel_elements = [
     Spacer(height=20),
     wavelength_radio_button_group,
     display_mode_radio,
+    path_length_row,
+    dpf_row,
+    lp_filter_checkbox,
+    lp_cutoff_row,
+    hp_filter_checkbox,
+    hp_cutoff_row,
+    baseline_cutoff_row,
     time_window_row,
     imu_select,
+    lsl_data_checkbox,
     Spacer(width=500)
 ]
 
 button_panel = column(*button_panel_elements)
 button_signal_level = Button(label="Signal level adjustment", width=200, align='center', disabled=True)
 button_run_power_calib = Button(label="Power Calibration", width=200, align='center', disabled=True)
+button_noise_estimation = Button(label="Noise Estimation", width=200, align='center', disabled=True)
 button_return = Button(label="Return", width=200, align='center', disabled=True)
 
 button_signal_level.on_event('button_click', button_signal_level_callback)
 button_run_power_calib.on_event('button_click', button_run_power_calib_callback)
+button_noise_estimation.on_event('button_click', button_noise_estimation_callback)
 button_return.on_event('button_click', button_return_callback)
 
 spacer_top = Spacer(sizing_mode='stretch_height')
@@ -1303,6 +1485,7 @@ power_calib_probe_panel, power_calib_graph, power_calib_labels, power_calib_labe
 power_calib_button_panel1 = column(spacer_top,
                                    button_signal_level,
                                    button_run_power_calib,
+                                   button_noise_estimation,
                                    button_return,
                                    Spacer(height=20),
                                    power_calib_status_div,

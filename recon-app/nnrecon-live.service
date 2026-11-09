@@ -1,0 +1,34 @@
+# systemd service: start the ninjaNIRS live image-reconstruction server on boot.
+#
+# Install on the recon Pi (see recon-app/README or the notes below):
+#   sudo cp ~/recon-app/nnrecon-live.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now nnrecon-live.service
+#
+# Adjust User / paths / port below if your setup differs (check with `whoami`
+# and `ls ~/nnrecon-env/bin/python ~/recon-app/live_recon_server.py`).
+
+[Unit]
+Description=ninjaNIRS live image reconstruction server
+# Prefer the network to be up so LSL discovery can find the sender. The server
+# also retries on its own, so this is best-effort, not a hard requirement.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=NinjaNIRS
+WorkingDirectory=/home/NinjaNIRS/recon-app
+# Run the venv's python directly (no "activate" needed). Add flags here if you
+# want them at boot, e.g.  --hp-cutoff 0.008  or  --peer <sender-ip>.
+ExecStart=/home/NinjaNIRS/nnrecon-env/bin/python /home/NinjaNIRS/recon-app/live_recon_server.py --source lsl --port 5008
+# Safety: point pylsl at the liblsl we built (normally found via ldconfig).
+Environment=PYLSL_LIB=/usr/local/lib/liblsl.so
+# Keep it running: restart on any exit/crash.
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
