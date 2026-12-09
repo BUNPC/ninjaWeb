@@ -128,6 +128,41 @@ def bitget(x, b):
     return val
 
 
+def compute_ramp_levels(rmin, rmax, nsteps, log=True):
+    """Integer power values for the intensity ramp.
+
+    rmin/rmax are raw 16-bit source power values (0-65535); nsteps is the number
+    of points from rmin to rmax inclusive. With log=True they are spaced
+    geometrically (log); with log=False they are spaced linearly (equal steps).
+    A log axis has no zero, so in log mode when rmin == 0 a dark (0) baseline
+    point is kept and the remaining points are log-spaced from 1 up to rmax.
+    Values are rounded to integer power and de-duplicated. Returns a sorted
+    ascending list.
+
+    Shared by the data-server parser (nn_parser.run_intensity_ramp) and the web
+    GUI (main.py) so both agree on exactly which values the sweep visits.
+    """
+    rmin = int(min(max(int(rmin), 0), 65535))
+    rmax = int(min(max(int(rmax), 0), 65535))
+    nsteps = max(1, min(65535, int(nsteps)))
+    if rmax < rmin:
+        rmin, rmax = rmax, rmin
+    if nsteps <= 1 or rmax == rmin:
+        return [rmin]
+    if not log:
+        return sorted({int(round(v)) for v in np.linspace(rmin, rmax, nsteps)})
+    if rmin >= 1:
+        vals = np.logspace(np.log10(rmin), np.log10(rmax), nsteps)
+        return sorted({int(round(v)) for v in vals})
+    # rmin == 0: keep a dark baseline, log-space the remaining points from 1..rmax
+    k = nsteps - 1
+    if k <= 1:
+        rest = [rmax]
+    else:
+        rest = [int(round(v)) for v in np.logspace(0.0, np.log10(rmax), k)]
+    return sorted(set([0] + rest))
+
+
 # ------------------------------------------------------------
 def ismember(a,b,options=None):
     if options == 'rows':

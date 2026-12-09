@@ -108,6 +108,12 @@ def parserLoop(queue):
     n_samples = 0
     frame_count = 0  # Frame counter for LSL synchronization
     while not sm.status_shm.buf[sm.STATUS_SHM_IDX['shutdown']]:
+        if sm.status_shm.buf[sm.STATUS_SHM_IDX['intensity_ramp']]:
+            # Intensity-ramp characterization: sweep source power levels,
+            # collecting per-channel mean/std at each level. Self-contained;
+            # clears the intensity_ramp flag when finished (or on error).
+            run_intensity_ramp(sm, acq_params)
+            continue
         if not sm.getStatus('power_calib'):
             # current_time = time.time()
             # elapsed_time = time.time() - previous_time
@@ -764,6 +770,184 @@ def parserLoop(queue):
     # clean up when shutting down
     sm.close()
     return
+
+
+def run_intensity_ramp(sm, acq_params):
+    """Sweep source power levels and record per-channel mean/std at each level.
+
+    Reads the ramp parameters from shared memory (set by the GUI):
+      - ramp_min / ramp_max : raw 16-bit source power to sweep (0-65535, inclusive)
+      - ramp_step           : number of steps (power values) from min to max,
+                              inclusive of both ends (>= 1). Spacing is log or
+                              linear per ramp_log; in log mode min == 0 keeps a
+                              dark baseline and the rest log-space from 1 to max.
+      - ramp_log            : 1 = log (geometric) spacing, 0 = linear spacing
+      - ramp_duration       : seconds of data to collect at each power value
+
+    For every level in the sequence it uploads the matching srcram, acquires for
+    the requested duration, and stores the per-channel mean and std of the
+    measurement-list signal. Results are written to
+    ``meas/<date>/IntensityRamp/IntensityRamp_<timestamp>.mat`` (and a copy to
+    ``meas/tmp_runtime_data/intensity_ramp.mat`` for the GUI). The function is
+    self-contained and always clears the ``intensity_ramp`` flag and stops
+    acquisition before returning, including on error or user cancellation.
+    """
+    STATUS = sm.STATUS_SHM_IDX
+
+    def _ramp_active():
+        return bool(sm.status_shm.buf[STATUS['intensity_ramp']])
+
+    def _upload_srcram(level):
+        """Build the srcram for a power level and have the recorder upload it.
+
+        Uses the ``power_calib_level == 8`` handshake, which the recorder only
+        services while acquisition is stopped and which does NOT open any data
+        files (unlike the run-transition upload path)."""
+        sm.status_shm.buf[STATUS['run']] = False
+        acq_params.srcram = acq_params.create_srcram_raw(acq_params.meas_list, level)
+        acq_params.mapped_indices = acq_params.map_to_measurementlist(
+            acq_params.srcram, acq_params.meas_list)
+        np.copyto(shared_arr, acq_params.srcram)
+        time.sleep(0.1)  # let the recorder register the stop (sys_running -> False)
+        sm.power_calib_level.buf[:2] = struct.pack('H', 8)
+        t_wait = time.time()
+        while struct.unpack('H', sm.power_calib_level.buf[:2])[0] != 0:
+            if time.time() - t_wait > 5.0:
+                print('Intensity ramp: timed out waiting for srcram upload')
+                break
+            time.sleep(0.01)
+        time.sleep(0.2)  # settle after upload
+        return len(np.where(acq_params.srcram[0, :, 31] == 0)[0]) + 1
+
+    packet_length = get_packet_length(sm)
+    shared_arr = np.ndarray((7, 1024, 32), dtype=np.uint16, buffer=sm.srcram.buf)
+
+    # --- Read and validate parameters ---
+    ramp_min = struct.unpack('H', sm.ramp_min.buf[:2])[0]
+    ramp_max = struct.unpack('H', sm.ramp_max.buf[:2])[0]
+    ramp_step = struct.unpack('H', sm.ramp_step.buf[:2])[0]
+    ramp_duration = struct.unpack('f', sm.ramp_duration.buf[:4])[0]
+
+    if not (ramp_duration > 0):
+        ramp_duration = 1.0
+    n_steps = max(1, int(ramp_step))  # ramp_step holds the NUMBER of steps/points
+    use_log = bool(sm.ramp_log.buf[0])  # 1 = log spacing, 0 = linear
+
+    # Power values from min to max (see math_utils.compute_ramp_levels). Log or
+    # linear per the GUI toggle; in log mode min == 0 keeps a dark baseline.
+    levels = mu.compute_ramp_levels(ramp_min, ramp_max, n_steps, use_log)
+
+    # Safety cap: a huge step count could request thousands of points (hours of
+    # acquisition). Cap the number actually run.
+    MAX_RAMP_LEVELS = 1000
+    if len(levels) > MAX_RAMP_LEVELS:
+        print(f'Intensity ramp: {len(levels)} power values requested; '
+              f'capping to {MAX_RAMP_LEVELS} (reduce Steps)')
+        levels = levels[:MAX_RAMP_LEVELS]
+
+    print(f'Intensity ramp starting: {len(levels)} {"log" if use_log else "linear"}-spaced '
+          f'power values {levels[0]}..{levels[-1]} ({n_steps} steps requested), '
+          f'{ramp_duration:.2f}s each')
+
+    # Suppress data-file creation in the recorder while we toggle run per level.
+    sm.status_shm.buf[STATUS['sig_level_tuning']] = True
+    sm.status_shm.buf[STATUS['run']] = False
+
+    n_detb_active = struct.unpack("i", sm.SYS_STATUS.buf[:4])[0]
+    n_imu_boards = struct.unpack("i", sm.SYS_STATUS.buf[6:])[0]
+    acc_active = bool(sm.SYS_STATUS.buf[5])
+    aux_active = bool(sm.SYS_STATUS.buf[4])
+
+    ramp_mean = None
+    ramp_std = None
+    n_frames_per_level = []
+    duration_actual = []
+    dt_per_level = []
+
+    try:
+        for i_level, level in enumerate(levels):
+            if not _ramp_active():
+                print('Intensity ramp cancelled by user')
+                break
+
+            n_states = _upload_srcram(level)
+            dt = n_states / 800.0
+            n_frames = max(1, int(np.ceil(ramp_duration / dt)))
+
+            # Start acquisition and discard the first (settling) frame.
+            sm.status_shm.buf[STATUS['run']] = True
+            get_n_frames(sm, acq_params, packet_length, n_states, 1)
+
+            data_ml_frames = []
+            t_start = time.time()
+            for _ in range(n_frames):
+                if not _ramp_active():
+                    break
+                raw_bytes_packet = get_n_frames(sm, acq_params, packet_length, n_states, 1)
+                data_ml_frame, _, _, _ = bytes_to_timeseries(
+                    raw_bytes_packet, acq_params.srcram, acq_params.mapped_indices,
+                    acq_params.meas_list, n_detb_active, acc_active, aux_active,
+                    packet_length, n_imu_boards)
+                data_ml_frames.append(data_ml_frame)
+            collected = time.time() - t_start
+
+            # Stop acquisition before changing to the next level.
+            sm.status_shm.buf[STATUS['run']] = False
+
+            if not data_ml_frames:
+                continue
+            data_ml_level = np.vstack(data_ml_frames)  # (n_samples, n_channels)
+            level_mean = np.nanmean(data_ml_level, axis=0)
+            level_std = np.nanstd(data_ml_level, axis=0)
+
+            if ramp_mean is None:
+                n_channels = level_mean.shape[0]
+                ramp_mean = np.full((n_channels, len(levels)), np.nan)
+                ramp_std = np.full((n_channels, len(levels)), np.nan)
+            ramp_mean[:, i_level] = level_mean
+            ramp_std[:, i_level] = level_std
+            n_frames_per_level.append(len(data_ml_frames))
+            duration_actual.append(collected)
+            dt_per_level.append(dt)
+            print(f'Intensity ramp level {level}: {len(data_ml_frames)} frames, '
+                  f'{collected:.2f}s, mean(nanmean)={np.nanmean(level_mean):.4g}')
+
+        # --- Save results ---
+        data_dir = os.path.join('..', 'meas',
+                                datetime.datetime.now().strftime('%y-%m-%d'),
+                                'IntensityRamp')
+        if not os.path.exists(data_dir):
+            os.makedirs(data_dir)
+        fname = 'IntensityRamp_' + datetime.datetime.now().strftime('%Y-%m-%d-%H-%M-%S') + '.mat'
+        file_path = os.path.join(data_dir, fname)
+        ramp_data = {
+            'levels': np.array(levels, dtype=np.float64),
+            'ramp_mean': ramp_mean if ramp_mean is not None else np.array([]),
+            'ramp_std': ramp_std if ramp_std is not None else np.array([]),
+            'duration_requested_sec': float(ramp_duration),
+            'duration_actual_sec': np.array(duration_actual, dtype=np.float64),
+            'n_frames_per_level': np.array(n_frames_per_level, dtype=np.float64),
+            'dt_per_level_sec': np.array(dt_per_level, dtype=np.float64),
+            'meas_list': acq_params.meas_list.astype(np.float64),
+        }
+        savemat(file_path, ramp_data)
+        tmp_dir = os.path.join('..', 'meas', 'tmp_runtime_data')
+        if not os.path.exists(tmp_dir):
+            os.makedirs(tmp_dir)
+        savemat(os.path.join(tmp_dir, 'intensity_ramp.mat'), ramp_data)
+        print(f'Intensity ramp complete. Saved to {file_path}')
+    except Exception as exc:
+        print(f'Intensity ramp error: {exc}')
+    finally:
+        # Always leave the sources OFF (level 0) and return the system to idle.
+        try:
+            _upload_srcram(0)
+        except Exception as exc:
+            print(f'Intensity ramp: failed to switch sources off: {exc}')
+        sm.status_shm.buf[STATUS['run']] = False
+        sm.status_shm.buf[STATUS['sig_level_tuning']] = False
+        sm.status_shm.buf[STATUS['intensity_ramp']] = False
+
 
 def get_packet_length(sm):
     header_indicator = np.array([254])  # byte indicating the header

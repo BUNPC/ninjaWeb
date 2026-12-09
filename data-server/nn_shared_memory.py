@@ -19,6 +19,7 @@ class NNSharedMemory:
                               ('update_statemap_file', False),\
                               ('noise_estimation', False),\
                               ('send_lsl_data', True),\
+                              ('intensity_ramp', False),\
                               ('shutdown', False)]
     STATUS_SHM_IDX = dict([ (key[0], idx) for idx, key in enumerate(STATUS_SHM_FIELDS_INIT) ])
     STATUS_SHM_SIZE = len(STATUS_SHM_FIELDS_INIT)
@@ -77,6 +78,20 @@ class NNSharedMemory:
             self.plot_display_mode = shared_memory.SharedMemory(name='plot_display_mode', create=True, size=2)
             self.plot_display_mode.buf[:2] = struct.pack('H', 1)  # Default to Delta OD
             self.power_calib_level = shared_memory.SharedMemory(name='power_calib_level', create=True, size=2)
+            # Intensity ramp parameters (set by the GUI, read by the parser).
+            # ramp_min/max are raw 16-bit source power values (0-65535, no formula);
+            # ramp_step is the NUMBER of power values from min to max (inclusive),
+            # spaced per ramp_log (1=log, 0=linear); ramp_duration is seconds per value.
+            self.ramp_min = shared_memory.SharedMemory(name='ramp_min', create=True, size=2)
+            self.ramp_min.buf[:2] = struct.pack('H', 0)
+            self.ramp_max = shared_memory.SharedMemory(name='ramp_max', create=True, size=2)
+            self.ramp_max.buf[:2] = struct.pack('H', 65535)
+            self.ramp_step = shared_memory.SharedMemory(name='ramp_step', create=True, size=2)
+            self.ramp_step.buf[:2] = struct.pack('H', 8)  # number of steps (points)
+            self.ramp_duration = shared_memory.SharedMemory(name='ramp_duration', create=True, size=4)
+            self.ramp_duration.buf[:4] = struct.pack('f', 2.0)  # seconds per power value
+            self.ramp_log = shared_memory.SharedMemory(name='ramp_log', create=True, size=1)
+            self.ramp_log.buf[0] = 1  # 1 = log spacing, 0 = linear
             self.path_length = shared_memory.SharedMemory(name='path_length', create=True, size=4)
             self.path_length.buf[:4] = struct.pack('f', 1.0)  # Default path length = 1.0 cm
             self.dpf = shared_memory.SharedMemory(name='dpf', create=True, size=4)
@@ -112,6 +127,11 @@ class NNSharedMemory:
             self.plot_wavelength = shared_memory.SharedMemory(name='plot_wavelength', create=False)
             self.plot_display_mode = shared_memory.SharedMemory(name='plot_display_mode', create=False)
             self.power_calib_level = shared_memory.SharedMemory(name='power_calib_level', create=False)
+            self.ramp_min = shared_memory.SharedMemory(name='ramp_min', create=False)
+            self.ramp_max = shared_memory.SharedMemory(name='ramp_max', create=False)
+            self.ramp_step = shared_memory.SharedMemory(name='ramp_step', create=False)
+            self.ramp_duration = shared_memory.SharedMemory(name='ramp_duration', create=False)
+            self.ramp_log = shared_memory.SharedMemory(name='ramp_log', create=False)
             self.path_length = shared_memory.SharedMemory(name='path_length', create=False)
             self.dpf = shared_memory.SharedMemory(name='dpf', create=False)
             self.lp_filter_enable = shared_memory.SharedMemory(name='lp_filter_enable', create=False)
@@ -163,6 +183,11 @@ class NNSharedMemory:
         self.plot_wavelength.close()
         self.plot_display_mode.close()
         self.power_calib_level.close()
+        self.ramp_min.close()
+        self.ramp_max.close()
+        self.ramp_step.close()
+        self.ramp_duration.close()
+        self.ramp_log.close()
         self.path_length.close()
         self.dpf.close()
         self.lp_filter_enable.close()
@@ -189,6 +214,11 @@ class NNSharedMemory:
             self.plot_wavelength.unlink()
             self.plot_display_mode.unlink()
             self.power_calib_level.unlink()
+            self.ramp_min.unlink()
+            self.ramp_max.unlink()
+            self.ramp_step.unlink()
+            self.ramp_duration.unlink()
+            self.ramp_log.unlink()
             self.path_length.unlink()
             self.dpf.unlink()
             self.lp_filter_enable.unlink()

@@ -33,6 +33,7 @@ from tornado.web import RequestHandler
 import sys
 sys.path.append('../data-server')
 import nn_shared_memory
+import math_utils  # shared helper for intensity-ramp log level spacing
 
 import probe_plot, plot_probe_power_calib
 
@@ -181,6 +182,7 @@ except Exception as e:
 
 # Variables to track previous state for transition detection in blocking_task
 prev_power_calib_status = False
+prev_intensity_ramp_status = False
 current_time_window = initial_time_window
 async def update(x, y, acc_y=None):
     # Update voltage data source
@@ -380,6 +382,7 @@ def button_enable_power_calib_callback():
     button_signal_level.disabled = False
     button_run_power_calib.disabled = False
     button_noise_estimation.disabled = False
+    button_intensity_ramp.disabled = False
     button_return.disabled = False
     power_calib_status_div.text = "<span style='color: red;'>Press power calibration button to start power calibration</span>"  # Change color when stopped
 
@@ -416,14 +419,18 @@ def button_return_callback():
         sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = False
         sm.status_shm.buf[sm.STATUS_SHM_IDX['sig_level_tuning']] = False
         sm.status_shm.buf[sm.STATUS_SHM_IDX['noise_estimation']] = False
+        sm.status_shm.buf[sm.STATUS_SHM_IDX['intensity_ramp']] = False  # cancel a running ramp
         button_run_power_calib.label = "Power Calibration"
         button_run_power_calib.button_type = "default"
         button_signal_level.button_type = "default"
         button_noise_estimation.button_type = "default"
+        button_intensity_ramp.label = "Run Intensity Ramp"
+        button_intensity_ramp.button_type = "default"
         power_calib_status_div.text = "<span style='color: green;'></span>"
         button_signal_level.disabled = True
         button_run_power_calib.disabled = True
         button_noise_estimation.disabled = True
+        button_intensity_ramp.disabled = True
         button_return.disabled = True
 
 def button_noise_estimation_callback():
@@ -436,6 +443,79 @@ def button_noise_estimation_callback():
     # sm.status_shm.buf[sm.STATUS_SHM_IDX['power_calib']] = False
     # sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = False # Activating this mode stops others
     # print("Mode: Return (all calibration/run off)")
+
+def button_intensity_ramp_callback():
+    """Start the intensity-ramp characterization sweep.
+
+    Reads min/max/step/duration from the input boxes, validates them, writes
+    them to shared memory, and raises the ``intensity_ramp`` flag that the data
+    server's parser watches. The parser sweeps the power levels, saving the
+    per-channel mean and std at each level, then clears the flag.
+    """
+    # Don't start while a power calibration or another ramp is in progress.
+    if sm.status_shm.buf[sm.STATUS_SHM_IDX['power_calib']]:
+        power_calib_status_div.text = "<span style='color: red;'>Finish power calibration before running the ramp</span>"
+        return
+    if sm.status_shm.buf[sm.STATUS_SHM_IDX['intensity_ramp']]:
+        return
+
+    try:
+        rmin = int(float(ramp_min_input.value))
+        rmax = int(float(ramp_max_input.value))
+        rstep = int(float(ramp_step_input.value))
+        rdur = float(ramp_duration_input.value)
+    except (ValueError, TypeError):
+        power_calib_status_div.text = "<span style='color: red;'>Ramp inputs (min, max, step, duration) must be numbers</span>"
+        return
+
+    # Validate / clamp. Power is a raw 16-bit source value, 0-65535 (no formula).
+    # Steps is a count (also stored as a 16-bit value, so bounded to 65535).
+    rmin = max(0, min(65535, rmin))
+    rmax = max(0, min(65535, rmax))
+    rstep = max(1, min(65535, rstep))
+    if rmax < rmin:
+        rmin, rmax = rmax, rmin
+    if rdur <= 0:
+        rdur = 1.0
+
+    # Reflect the validated values back into the input boxes.
+    ramp_min_input.value = str(rmin)
+    ramp_max_input.value = str(rmax)
+    ramp_step_input.value = str(rstep)
+    ramp_duration_input.value = f"{rdur:g}"
+
+    # Spacing toggle: checked = log, unchecked = linear.
+    use_log = 0 in ramp_log_checkbox.active
+
+    # Push parameters to shared memory, then trigger the parser.
+    sm.ramp_min.buf[:2] = struct.pack('H', rmin)
+    sm.ramp_max.buf[:2] = struct.pack('H', rmax)
+    sm.ramp_step.buf[:2] = struct.pack('H', rstep)
+    sm.ramp_duration.buf[:4] = struct.pack('f', rdur)
+    sm.ramp_log.buf[0] = 1 if use_log else 0
+    sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = False
+    sm.status_shm.buf[sm.STATUS_SHM_IDX['sig_level_tuning']] = False
+    sm.status_shm.buf[sm.STATUS_SHM_IDX['intensity_ramp']] = True
+
+    # rstep is the number of steps (power values) from min to max; the shared
+    # helper keeps this count identical to the parser's actual sweep.
+    n_levels = len(math_utils.compute_ramp_levels(rmin, rmax, rstep, use_log))
+    spacing = "log" if use_log else "linear"
+    button_intensity_ramp.label = "Ramp running..."
+    button_intensity_ramp.button_type = "success"
+    button_signal_level.button_type = "default"
+    button_noise_estimation.button_type = "default"
+    power_calib_status_div.text = (
+        f"<span style='color: green;'>Intensity ramp: power {rmin}-{rmax}, "
+        f"{rstep} {spacing} steps ({n_levels} values), {rdur:g}s each. Collecting...</span>")
+
+def update_intensity_ramp_done_ui():
+    """Reset the intensity-ramp button/status once the parser clears the flag."""
+    button_intensity_ramp.label = "Run Intensity Ramp"
+    button_intensity_ramp.button_type = "default"
+    power_calib_status_div.text = (
+        "<span style='color: green;'>Intensity ramp complete. Saved under "
+        "meas/&lt;date&gt;/IntensityRamp. Sources off.</span>")
 
 def spatial_multiplexing_callback(attr, old, new):
     pass
@@ -532,12 +612,17 @@ def update_rpi_status(voltage, current, temperature, fan_speed):
     rpi_status_line2.text = f"T:{temperature:.1f}°C  Fan:{fan_speed:4d}RPM"
 
 def blocking_task():
-    global prev_power_calib_status
+    global prev_power_calib_status, prev_intensity_ramp_status
     x0=0
     while True:
         current_power_calib_status = sm.getStatus('power_calib')
         if prev_power_calib_status == True and current_power_calib_status == False:
             doc.add_next_tick_callback(partial(update_darkplots_and_ui))
+        # Detect the intensity ramp finishing (parser clears the flag).
+        current_intensity_ramp_status = sm.getStatus('intensity_ramp')
+        if prev_intensity_ramp_status and not current_intensity_ramp_status:
+            doc.add_next_tick_callback(partial(update_intensity_ramp_done_ui))
+        prev_intensity_ramp_status = current_intensity_ramp_status
         if sm.getStatus('disp_rbuf_wr_idx') != sm.getStatus('disp_rbuf_rd_idx'):
             if not sm.getStatus('sig_level_tuning'):
                 y = sm.disp_rbuf[sm.getStatus('disp_rbuf_rd_idx')%sm.DISP_RBUF_SIZE]
@@ -1435,9 +1520,22 @@ button_run_power_calib = Button(label="Power Calibration", width=200, align='cen
 button_noise_estimation = Button(label="Noise Estimation", width=200, align='center', disabled=True)
 button_return = Button(label="Return", width=200, align='center', disabled=True)
 
+# --- Intensity ramp controls ---
+# min/max are raw 16-bit source power values (0-65535, no formula); steps is the
+# number of power values from min to max (inclusive), spaced log or linear per the
+# "Log spacing" checkbox; duration is seconds per value. (In log mode, min=0 keeps
+# a dark baseline, then log-spaces from 1.)
+ramp_min_input = TextInput(title="Min", value="0", width=75)
+ramp_max_input = TextInput(title="Max", value="65535", width=75)
+ramp_step_input = TextInput(title="Steps", value="8", width=75)
+ramp_duration_input = TextInput(title="Dur [s]", value="2", width=60)
+ramp_log_checkbox = CheckboxGroup(labels=["Log spacing"], active=[0], width=110, align='center')
+button_intensity_ramp = Button(label="Run Intensity Ramp", width=200, align='center', disabled=True)
+
 button_signal_level.on_event('button_click', button_signal_level_callback)
 button_run_power_calib.on_event('button_click', button_run_power_calib_callback)
 button_noise_estimation.on_event('button_click', button_noise_estimation_callback)
+button_intensity_ramp.on_event('button_click', button_intensity_ramp_callback)
 button_return.on_event('button_click', button_return_callback)
 
 spacer_top = Spacer(sizing_mode='stretch_height')
@@ -1516,7 +1614,21 @@ power_calib_bottom_panel = row(power_calib_sig_sds, power_calib_dark_level, powe
 power_calib_right_top_panel = column(power_calib_button_panel, power_calib_poor_snr_optodes)
 power_calib_top_panel = row(power_calib_probe_panel, power_calib_right_top_panel)
 
-power_calib_panel = column(power_calib_top_panel, power_calib_bottom_panel)
+# Intensity ramp controls: min / max / step power levels + duration, and the
+# button that launches the sweep. Kept on its own row so it does not disturb the
+# fixed-height button panels above.
+power_calib_ramp_panel = row(
+    Div(text="<b>Intensity&nbsp;Ramp</b><br><span style='font-size:85%'>power 0&ndash;65535</span>", width=120, align='center'),
+    ramp_min_input,
+    ramp_max_input,
+    ramp_step_input,
+    ramp_duration_input,
+    ramp_log_checkbox,
+    button_intensity_ramp,
+    align='center'
+)
+
+power_calib_panel = column(power_calib_top_panel, power_calib_ramp_panel, power_calib_bottom_panel)
 
 # Create a dedicated download panel
 download_panel = column(

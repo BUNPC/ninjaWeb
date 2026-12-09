@@ -90,6 +90,52 @@ class ParameterParser:
 
         return srcram
 
+    def create_srcram_raw(self, meas_list, raw_power):
+        """Build a source RAM driving every source at a raw 16-bit power value.
+
+        Unlike create_srcram(), which takes a 0-7 level index and looks the power
+        up in a logspace table, this writes ``raw_power`` (0-65535) directly into
+        the 16 power bits -- no formula. ``raw_power == 0`` marks the dark state
+        (sources off). Used by the intensity-ramp sweep so the GUI can request
+        arbitrary power values.
+        """
+        raw_power = int(max(0, min(2 ** 16 - 1, int(raw_power))))
+
+        # Initialize srcram array
+        srcram = np.zeros((7, 1024, 32), dtype=np.uint16)
+        srcram[:, :, 20] = 1
+        srcram[:, :, 30] = 1  # hack for identifying source 0 in map_to_measurementlist()
+
+        lstS = np.unique(meas_list[:, 0])
+
+        iState = 0
+        for iS in range(len(lstS)):
+            iSrcMod = int(np.ceil((lstS[iS] - 0.1) / 8)) - 1
+            iSrc = int((lstS[iS] - 1) % 8)
+
+            srcram[iSrcMod, iState, :16] = mu.bitget(raw_power, range(0, 16))
+            srcram[iSrcMod, iState, 16:20] = mu.bitget(iSrc * 2, range(0, 4))
+            srcram[iSrcMod, iState, 20] = 0
+            srcram[iSrcMod, iState, 30] = 0
+            if raw_power == 0:
+                srcram[iSrcMod, iState, 20] = 1
+
+            iState += 2
+
+            srcram[iSrcMod, iState, :16] = mu.bitget(raw_power, range(0, 16))
+            srcram[iSrcMod, iState, 16:20] = mu.bitget(iSrc * 2 + 1, range(0, 4))
+            srcram[iSrcMod, iState, 20] = 0
+            srcram[iSrcMod, iState, 30] = 0
+            if raw_power == 0:
+                srcram[iSrcMod, iState, 20] = 1
+
+            iState += 2  # +2 to include a dark state
+
+        # Mark sequence end
+        srcram[:, (iState - 1):, 31] = 1
+
+        return srcram
+
     def create_srcram_for_all_levels(self, meas_list):
 
         # Initialize srcram array
