@@ -17,7 +17,13 @@ from scipy.io import loadmat, savemat
 def parserLoop(queue):
 
     acq_params = parameter_parser.ParameterParser()
-    ml_length = len(np.where(acq_params.meas_list[:, 3] == 1)[0])
+    wavelength_column = 3
+    wavelength_ids = np.unique(acq_params.meas_list[:, wavelength_column]).astype(int)
+    ml_length = len(np.where(acq_params.meas_list[:, wavelength_column] == wavelength_ids[0])[0])
+    wavelength_measurement_indices = {
+        wavelength_id: np.flatnonzero(acq_params.meas_list[:, wavelength_column] == wavelength_id)
+        for wavelength_id in wavelength_ids
+    }
     n_srcs = acq_params.probe['SD']['nSrcs'][0][0][0][0]
     n_dets = acq_params.probe['SD']['nDets'][0][0][0][0]
     sm = nn_shared_memory.NNSharedMemory(main=False, parser=True, ml_length=ml_length, n_srcs=n_srcs, n_dets=n_dets)
@@ -73,15 +79,14 @@ def parserLoop(queue):
                     # imu_data can be None if no IMU boards are present or data not available
                     if imu_data is None:
                         # No IMU available — set accelerometer value to NaN and skip IMU processing
-                        print('imu_data: None')
                         acc_val = float('nan')
                     else:
                         # Safe print of a representative IMU value (guard against exceptions)
-                        try:
-                            print('imu_data', np.nanmax(4*imu_data[0,0,4,:]/(pow(2,15)-1)))
-                        except Exception as _e:
-                            # If something goes wrong computing a max, ignore and continue
-                            pass
+                        # try:
+                        #     print('imu_data', np.nanmax(4*imu_data[0,0,4,:]/(pow(2,15)-1)))
+                        # except Exception as _e:
+                        #     # If something goes wrong computing a max, ignore and continue
+                        #     pass
 
                         imu_idx = struct.unpack('H', sm.plot_imu_idx.buf[:2])[0]
 
@@ -117,7 +122,9 @@ def parserLoop(queue):
                     aux_val = float(sum([buf[5+ib]*256**ib for ib in range(3)]) * 3.3/(237)/4095)
                     si = sm.status_shm.buf[sm.STATUS_SHM_IDX['disp_rbuf_wr_idx']]
                     ml_idx = struct.unpack('H', sm.plot_ml_idx.buf[:2])[0]
-                    selected_wavelenth = struct.unpack('H', sm.plot_wavelength.buf[:2])[0]
+                    selected_wavelength = struct.unpack('H', sm.plot_wavelength.buf[:2])[0]
+                    if selected_wavelength not in wavelength_measurement_indices:
+                        selected_wavelength = wavelength_ids[0]
                     if n_samples == 0:
                         # data_ml_mean = np.nanmean(data_ml, axis=0, keepdims=True)
                         data_ml_mean = data_ml[-1:,:]
@@ -126,12 +133,16 @@ def parserLoop(queue):
                         non_nan_mask = ~np.isnan(data_ml)
                         data_ml_mean[non_nan_mask] = 0.98*data_ml_mean[non_nan_mask]+0.02*data_ml[non_nan_mask]
                     n_samples = n_samples+1
-                    if selected_wavelenth == 2:
-                        ml_idx = ml_idx+ml_length
+                    base_indices = wavelength_measurement_indices[wavelength_ids[0]]
+                    if ml_idx < len(base_indices) and selected_wavelength in wavelength_measurement_indices:
+                        base_measurement = acq_params.meas_list[base_indices[ml_idx], :2]
+                        selected_indices = wavelength_measurement_indices[selected_wavelength]
+                        matching_indices = selected_indices[
+                            np.all(acq_params.meas_list[selected_indices, :2] == base_measurement, axis=1)]
+                        if len(matching_indices) == 1:
+                            ml_idx = int(matching_indices[0])
                     sig_val = float(data_ml[:,ml_idx][0])
                     sig_mean = float(data_ml_mean[:,ml_idx][0])
-                    print('sig_val', sig_val)
-                    print('sig_mean', sig_mean)
                     if sm.getStatus('delta_OD'):
                         sig = -np.log(sig_val/sig_mean)
                         sig_value = sig.item()
@@ -194,8 +205,7 @@ def parserLoop(queue):
             
             # Get power_level_input from shared memory
             power_level_input = struct.unpack('H', sm.power_level_input.buf[:2])[0]
-            print(f'Power level input: {power_level_input}')
-            if power_level_input >=1 and power_level_input <=7:
+            if power_level_input >= 1 and power_level_input <=7:
                 acq_params.srcram = acq_params.create_srcram(acq_params.meas_list, power_level_input)
                 acq_params.mapped_indices = acq_params.map_to_measurementlist(acq_params.srcram, acq_params.meas_list)
                 np.copyto(shared_arr, acq_params.srcram)
@@ -203,20 +213,29 @@ def parserLoop(queue):
                 # Signal that srcram is ready to be uploaded
                 sm.power_calib_level.buf[:2] = struct.pack('H', 8)
                 sm.status_shm.buf[sm.STATUS_SHM_IDX['power_calib']] = False
-                print(f'Srcram created for power level {power_level_input}')
+                mat_data = {}
+                state_indices = acq_params.mapped_indices + np.array([1, 1, 2])
+                mat_data['stateIndices'] = state_indices.astype(np.float64)
+                mat_data['optPowerLevel'] =  []
+                mat_data['srcPowerLowHigh'] = []
+                mat_data['dataLEDPowerCalibration'] = []
+                mat_data['dSig'] = []
+                mat_data['srcModuleGroups'] = []
+                data_dir = os.path.join('..', 'meas', 'tmp_runtime_data')
+                if not os.path.exists(data_dir):
+                    os.makedirs(data_dir)
+                file_path = os.path.join(data_dir, 'statemap_additions.mat')
+                savemat(file_path, mat_data)
             else:
                 if sm.status_shm.buf[sm.STATUS_SHM_IDX['fast_power_calib']]:
-                    print('fast_power_calibration..............................')
                     sm.power_calib_level.buf[:2] = struct.pack('H', 0)
                     acq_params.srcram = acq_params.create_srcram(acq_params.meas_list, 0)
                     acq_params.mapped_indices = acq_params.map_to_measurementlist(acq_params.srcram, acq_params.meas_list)
                     np.copyto(shared_arr, acq_params.srcram)
                     n_states = len(np.where(acq_params.srcram[0, :, 31] == 0)[0]) + 1
-                    print('running for level before start running', 0)
                     sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = True
                     raw_bytes_temp = get_n_frames(sm, acq_params, packet_length, n_states, 1)
                     raw_bytes_packet = get_n_frames(sm, acq_params, packet_length, n_states, 4)
-                    print('raw_bytes_packet', raw_bytes_packet[0], raw_bytes_packet[1])
                     sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = False
                     n_detb_active = struct.unpack("i", sm.SYS_STATUS.buf[:4])[0]
                     n_imu_boards = struct.unpack("i", sm.SYS_STATUS.buf[6:])[0]
@@ -238,11 +257,9 @@ def parserLoop(queue):
                     acq_params.mapped_indices = acq_params.map_to_measurementlist(acq_params.srcram, acq_params.meas_list)
                     np.copyto(shared_arr, acq_params.srcram)
                     n_states = len(np.where(acq_params.srcram[0, :, 31] == 0)[0]) + 1
-                    print('running for level before start running', 0)
                     sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = True
                     raw_bytes_temp = get_n_frames(sm, acq_params, packet_length, n_states, 1)
                     raw_bytes_packet = get_n_frames(sm, acq_params, packet_length, n_states, 4)
-                    print('raw_bytes_packet', raw_bytes_packet[0], raw_bytes_packet[1])
                     sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = False
                     n_detb_active = struct.unpack("i", sm.SYS_STATUS.buf[:4])[0]
                     n_imu_boards = struct.unpack("i", sm.SYS_STATUS.buf[6:])[0]
@@ -276,11 +293,9 @@ def parserLoop(queue):
                         acq_params.mapped_indices = acq_params.map_to_measurementlist(acq_params.srcram, acq_params.meas_list)
                         np.copyto(shared_arr, acq_params.srcram)
                         n_states = len(np.where(acq_params.srcram[0, :, 31] == 0)[0])+1
-                        print('running for level before start running', iPower)
                         sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = True
                         raw_bytes_temp = get_n_frames(sm, acq_params, packet_length, n_states, 1)
                         raw_bytes_packet = get_n_frames(sm, acq_params, packet_length, n_states, 4)
-                        print('raw_bytes_packet', raw_bytes_packet[0], raw_bytes_packet[1])
                         sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = False
                         n_detb_active = struct.unpack("i", sm.SYS_STATUS.buf[:4])[0]
                         n_imu_boards = struct.unpack("i", sm.SYS_STATUS.buf[6:])[0]
@@ -315,8 +330,6 @@ def parserLoop(queue):
                 threshLow = 10 ** (thresholds[0] / 20)
                 n_srcs = acq_params.probe['SD']['nSrcs'][0][0][0][0]
                 n_dets = acq_params.probe['SD']['nDets'][0][0][0][0]
-                print('n_srcs', n_srcs)
-                print('n_dets', n_dets)
                 srcram, opt_power_level, dark_sig, src_module_groups, src_power_low_high = power_calibration_dual_levels(acq_params.meas_list, n_srcs, data_power, thresholds, 1)
 
                 time.sleep(5)
@@ -326,18 +339,16 @@ def parserLoop(queue):
                 # if power_calib_level == 8, srcram will be uploaded
                 sm.power_calib_level.buf[:2] = struct.pack('H', 8)
 
-                lst1 = np.where(acq_params.meas_list[:, 3] == 1)[0]
-                lst2 = np.where(acq_params.meas_list[:, 3] == 2)[0]
+                lst1 = np.where(acq_params.meas_list[:, wavelength_column] == 1)[0]
+                lst2 = np.where(acq_params.meas_list[:, wavelength_column] == 2)[0]
 
                 sm.status_shm.buf[sm.STATUS_SHM_IDX['power_calib']] = False
                 sm.status_shm.buf[sm.STATUS_SHM_IDX['sig_level_tuning']] = True
-                print('running signal level adjustment')
                 sm.status_shm.buf[sm.STATUS_SHM_IDX['run']] = True
                 ml_sig_values = np.ones(len(lst1), dtype=np.int16)
                 jet_colormap = cm.get_cmap('jet', 80)
                 cm_lookup_table = (jet_colormap(np.linspace(0, 1, 80))[:, :3] * 255).astype(np.uint8)
                 n_states = len(np.where(acq_params.srcram[0, :, 31] == 0)[0])+1
-                print('n_states', n_states)
                 time.sleep(0.5)
                 # save state indicesc dark sig, power levels and other information as
                 # mat file so that it can be loaded in recorder process and save into statemap when its created.
@@ -358,8 +369,8 @@ def parserLoop(queue):
                 file_path = os.path.join(data_dir, 'statemap_additions.mat')
                 savemat(file_path, mat_data)
                 while True:
-                    if sm.getStatus('raw_rbuf_wr_idx') != sm.getStatus('raw_rbuf_rd_idx'):
-                        print('inside signal level adjustment')
+                    # if sm.getStatus('raw_rbuf_wr_idx') != sm.getStatus('raw_rbuf_rd_idx'):
+                    #     print('inside signal level adjustment')
                     if not sm.status_shm.buf[sm.STATUS_SHM_IDX['sig_level_tuning']]:
                         break
                     si = sm.status_shm.buf[sm.STATUS_SHM_IDX['raw_rbuf_rd_idx']] % sm.RAW_RBUF_SLOTS * sm.RAW_RBUF_SLOT_SIZE
@@ -406,7 +417,6 @@ def parserLoop(queue):
                         n_poor_dets[int(acq_params.meas_list[lst_tmp1[i_ml],1])-1] += 1
                         i_col = int(np.ceil((20 * np.log10(max(min(min(data_sig[lst_tmp1[i_ml]], data_sig[lst_tmp2[i_ml]]), 1e-2), 1e-4)) + 81) * cm_lookup_table.shape[0] / 41))
                         ml_sig_values[lstl[i_ml]] = -i_col
-                    # print('ml_sig_values = ', ml_sig_values)
 
                     np.copyto(shared_arr_ml_sig, ml_sig_values)
                     np.copyto(shared_arr_n_poor_srcs, n_poor_srcs)
@@ -447,7 +457,6 @@ def get_packet_length(sm):
     payload_size = (n_det_boards+n_imu_boards) * det_bytes_per_board
     offset = len(header_indicator) + state_number_length + aux_bytes  # offset for first payload byte
     packet_length = offset + payload_size + acc_bytes
-    print('packet_length', packet_length)
     return packet_length
 
 def get_n_frames(sm, acq_params, packet_length, n_states, n):
@@ -484,7 +493,6 @@ def get_n_frames(sm, acq_params, packet_length, n_states, n):
         if not sm.status_shm.buf[sm.STATUS_SHM_IDX['run']]:
             break
 
-    print('end get n_frames')
     return raw_bytes_packet
 
 def power_calibration_dual_levels(ml, nSrcs, dataLEDPowerCalibration, thresholds, flagSpatialMultiplex):
@@ -560,7 +568,7 @@ def power_calibration_dual_levels(ml, nSrcs, dataLEDPowerCalibration, thresholds
     dSig = np.zeros(len(ml))
     nDets = max(ml[:, 1])
     srcPowerLowHigh = np.zeros((8 * 7, int(nDets), 2))
-    maxPower = np.round(np.logspace(3, np.log10(2 ** 16 - 1), 7)).astype(int)
+    maxPower = np.round(np.logspace(1.7, np.log10(2 ** 16 - 1), 7)).astype(int)
 
     for iML in range(len(ml)):
         iS = int((ml[iML, 0] - 1) % 8)
@@ -739,7 +747,6 @@ def bytes_to_timeseries(raw_bytes, srcram, mapped_indices, meas_list, n_det_boar
                                    for board_idx in range(n_imub_boards)])
         imu_counters = reshaped_data[counter_indices, :]  # Shape: (n_imub_boards, num_packets)
         imu_ids = imu_counters % 8  # Which IMU (0-7) for each board and packet
-        print('imu_ids', imu_ids)
         # Create indices for all sensor data at once
         data_start_indices = np.array([imu_start_idx + board_idx * imu_data_length + 3 
                                       for board_idx in range(n_imub_boards)])

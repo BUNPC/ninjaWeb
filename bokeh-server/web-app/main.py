@@ -35,6 +35,17 @@ import nn_shared_memory
 
 import probe_plot, plot_probe_power_calib
 
+
+def flatten_numeric_values(value):
+    array = np.asarray(value, dtype=object)
+    values = []
+    for item in array.flat:
+        if isinstance(item, np.ndarray):
+            values.extend(flatten_numeric_values(item))
+        else:
+            values.append(float(item))
+    return values
+
 # HTTP Request Handlers for File Downloads
 class FileDownloadHandler(RequestHandler):
     def get(self, date, filename):
@@ -169,6 +180,9 @@ sm = nn_shared_memory.NNSharedMemory(main=False)
 prev_power_calib_status = False
 current_time_window = initial_time_window
 async def update(x, y, acc_y=None):
+    # Debug: Print time value
+    print(f"update() called with time: {x[0] if x else 'empty'}")
+    
     # Update voltage data source
     new_data = dict(x=x, y=y)
     source.stream(new_data, rollover=buffer_size)
@@ -433,7 +447,7 @@ def fast_calib_callback(attr, old, new):
 
 # Callback for Wavelength RadioButtonGroup
 def wavelength_callback(attr, old, new):
-    selected_wavelength = new + 1
+    selected_wavelength = wavelength_ids[new]
     sm.plot_wavelength.buf[:2] = struct.pack('H', selected_wavelength)
 
 # Callback for Delta OD CheckboxGroup
@@ -491,25 +505,53 @@ def update_power_level_ui(power_level):
 def blocking_task():
     global prev_power_calib_status
     x0=0
+    # Buffers to accumulate data points before updating
+    x_buffer = []
+    y_buffer = []
+    acc_y_buffer = []
+    update_batch_size = 5
+    
     while True:
         current_power_calib_status = sm.getStatus('power_calib')
         power_level_input = struct.unpack('H', sm.power_level_input.buf[:2])[0]
-        if prev_power_calib_status == True and current_power_calib_status == False and power_level_input == 0:
+        if prev_power_calib_status == True and current_power_calib_status == False and power_level_input == -1:
             doc.add_next_tick_callback(partial(update_darkplots_and_ui))
-        if prev_power_calib_status == True and current_power_calib_status == False and power_level_input > 0:
+        if prev_power_calib_status == True and current_power_calib_status == False and power_level_input >= 0:
             print("Power level input updated to ", power_level_input)
             doc.add_next_tick_callback(partial(update_power_level_ui, power_level_input))
         if sm.getStatus('disp_rbuf_wr_idx') != sm.getStatus('disp_rbuf_rd_idx'):
             if not sm.getStatus('sig_level_tuning'):
-                y = sm.disp_rbuf[sm.getStatus('disp_rbuf_rd_idx')%sm.DISP_RBUF_SIZE]
-                x = sm.disp_rbuf_time[sm.getStatus('disp_rbuf_rd_idx')%sm.DISP_RBUF_SIZE]
+                rd_idx = sm.getStatus('disp_rbuf_rd_idx')
+                y = sm.disp_rbuf[rd_idx % sm.DISP_RBUF_SIZE]
+                x = sm.disp_rbuf_time[rd_idx % sm.DISP_RBUF_SIZE]
                 # Extract accelerometer data from the same index
-                acc_y = sm.acc_rbuf[sm.getStatus('disp_rbuf_rd_idx')%sm.DISP_RBUF_SIZE]
+                acc_y = sm.acc_rbuf[rd_idx % sm.DISP_RBUF_SIZE]
+                
+                # Debug: Print time from shared memory before updating
+                # print(f"blocking_task: Read time={x} from buffer index {rd_idx % sm.DISP_RBUF_SIZE}")
+                
                 sm.status_shm.buf[sm.STATUS_SHM_IDX['disp_rbuf_rd_idx']] = (sm.status_shm.buf[sm.STATUS_SHM_IDX['disp_rbuf_rd_idx']] + 1) % sm.DISP_RBUF_SIZE
-                # x = x0/800
-                doc.add_next_tick_callback(partial(update, x=[x], y=[y], acc_y=[acc_y]))
+                
+                # Accumulate data points
+                x_buffer.append(x)
+                y_buffer.append(y)
+                acc_y_buffer.append(acc_y)
                 x0 += 1
+                
+                # Update plot every 10 points
+                if len(x_buffer) >= update_batch_size:
+                    doc.add_next_tick_callback(partial(update, x=x_buffer.copy(), y=y_buffer.copy(), acc_y=acc_y_buffer.copy()))
+                    x_buffer.clear()
+                    y_buffer.clear()
+                    acc_y_buffer.clear()
+                    time.sleep(0.0001)
             else:
+                # Flush any remaining buffered data when switching modes
+                if len(x_buffer) > 0:
+                    doc.add_next_tick_callback(partial(update, x=x_buffer.copy(), y=y_buffer.copy(), acc_y=acc_y_buffer.copy()))
+                    x_buffer.clear()
+                    y_buffer.clear()
+                    acc_y_buffer.clear()
                 # get ml_sig_vales
                 shared_arr_ml_sig = np.ndarray(ml_length, dtype=np.int16, buffer=sm.ml_sig_values.buf)
                 # ml_sig_values = np.copy(shared_arr_ml_sig)
@@ -595,7 +637,6 @@ def update_power_calib_plot_safe(plot, edge_data_source, label_data_source, node
     new_alpha = []
     new_line_color = []
     colormap = Viridis256 # Using the Viridis256 palette
-    print(ml_sig_values)
 
     for i, sig_value in enumerate(ml_sig_values):
         if sig_value == 1:
@@ -1105,7 +1146,19 @@ det_x = det_pos[:, 0]
 det_y = det_pos[:, 1]
 
 # Add RadioButtonGroup for Wavelength selection
-wavelength_radio_button_group = RadioButtonGroup(labels=[str(sd_data['SD']['Lambda'][0][0][0][0])+'nm', str(sd_data['SD']['Lambda'][0][0][0][1])+'nm'], active=0, width=200, align="center")
+measurement_list = sd_data['SD']['MeasList'][0][0]
+wavelength_column = 3
+wavelength_ids = [int(wavelength_id) for wavelength_id in np.unique(measurement_list[:, wavelength_column])]
+wavelength_values = flatten_numeric_values(sd_data['SD']['Lambda'])
+wavelength_values_by_id = dict(zip(wavelength_ids, wavelength_values))
+wavelength_labels = [
+    f"{wavelength_values_by_id[wavelength_id]:g}nm"
+    if wavelength_id in wavelength_values_by_id
+    else f"WL {wavelength_id}"
+    for wavelength_id in wavelength_ids
+]
+sm.plot_wavelength.buf[:2] = struct.pack('H', wavelength_ids[0])
+wavelength_radio_button_group = RadioButtonGroup(labels=wavelength_labels, active=0, width=200, align="center")
 wavelength_radio_button_group.on_change('active', wavelength_callback)
 
 n_dets = len(sd_data['SD']['DetPos2D'][0][0])
@@ -1174,7 +1227,7 @@ button_run_power_calib = Button(label="Power Calibration", width=200, align='cen
 button_return = Button(label="Return", width=200, align='center', disabled=True)
 
 # Power calibration level input (0-7)
-power_calib_level_input = TextInput(title="Power Level (0-7):", value="0", width=200, align='center')
+power_calib_level_input = TextInput(title="Power Level (1-7): For regular behaviour use 0", value="0", width=200, align='center')
 
 def power_calib_level_callback(attr, old, new):
     """Update shared memory when power calibration level changes."""

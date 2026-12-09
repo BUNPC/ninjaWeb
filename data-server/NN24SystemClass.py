@@ -247,7 +247,7 @@ class NNSystem():
     def initStatReg(self):
         # Create default status register values
         self.rpi0_rec_en = False
-        self.v_src_boost = False  # increase voltage for high power LED
+        self.v_src_boost = True  # increase voltage for high power LED
         self.vn22clk_en = False
         self.vn3p4_en = False
         self.vn22_en = False
@@ -790,3 +790,40 @@ class NNSystem():
                 n_bytes_rxd += len(buf) - 2
             bytes_available = min(bytes_available, n_bytes_req - n_bytes_rxd)
         return n_bytes_rxd
+    
+    # ----------------------------------------------------------------------
+    def setSrcBManState(self, brd_sel, dac_val, led_sel):
+        # Manually enable an LED on a source card while system is not running.
+        # Helpful for system characterization, such as measuring LED power and current.
+        #
+        # Brd_sel is 0..6 and led_sel is 0..15 with 16 being completely off.
+        # DAC levels in this manual operation are limited to 50% in the source card firmware to prevent overheating
+
+        offset = 48
+
+        #ramb_old = self.ramb.copy()
+        self.ramb = genSingleSourceRAMB(brd_sel+32, True)
+        self.uploadToRAM('b', False)
+
+        valbytes = [0]*4
+        cmdbytes = [0]*2
+
+        # set manual state values
+        valbytes[0:2] = [dac_val%256, dac_val>>8]
+        valbytes[2] = led_sel
+        cmdbytes[1] = 128 + offset + 15
+        cmdbytes[0] = 0xF9
+        self.writeBytes([255] + cmdbytes + valbytes)
+
+        # unlock manual state
+        valbytes = [0]*4
+        valbytes[1] = 1
+        cmdbytes[1] = 128 + offset + 15
+        cmdbytes[0] = 0xFF
+        self.writeBytes([255] + cmdbytes + valbytes)
+
+        # enable manual state
+        valbytes[1] = 2
+        cmdbytes[1] = 128 + offset + 15
+        cmdbytes[0] = 0xFF
+        self.writeBytes([255] + cmdbytes + valbytes)

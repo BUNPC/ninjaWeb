@@ -26,14 +26,14 @@ def gen_probe_plot(sd_data):
     src_pos = sd_data['SD']['SrcPos2D'][0][0]
     det_pos = sd_data['SD']['DetPos2D'][0][0]
     ml = sd_data['SD']['MeasList'][0][0]
-    ml_length = len(np.where(ml[:, 3] == 1)[0])
+    wavelength_column = 3
+    wavelength_ids = np.unique(ml[:, wavelength_column])
+    ml_length = len(np.where(ml[:, wavelength_column] == wavelength_ids[0])[0])
     n_src = len(src_pos)
     n_det = len(det_pos)
 
-    # create single wavelength measurement list
-    if (len(ml) % 2 != 0) or (max(ml[:, 3]) != 2):
-        print("Error: Measurement list not as expected.")
-    ml_onewl = ml[:int(len(ml) / 2), [0, 1]]
+    # Use the first available wavelength to draw the probe geometry.
+    ml_onewl = ml[ml[:, wavelength_column] == wavelength_ids[0]][:, [0, 1]]
 
     # calculate square axis ranges
     min_c = min(src_pos.min(), det_pos.min()) * 1.08

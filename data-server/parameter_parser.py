@@ -8,6 +8,18 @@ import numpy as np
 import math_utils as mu
 
 
+def flatten_numeric_values(value):
+    """Flatten MATLAB scalar/object arrays into Python floats."""
+    array = np.asarray(value, dtype=object)
+    values = []
+    for item in array.flat:
+        if isinstance(item, np.ndarray):
+            values.extend(flatten_numeric_values(item))
+        else:
+            values.append(float(item))
+    return values
+
+
 class ParameterParser:
     def __init__(self):
         # load Config.cfg
@@ -24,6 +36,18 @@ class ParameterParser:
 
         # create srcrm and mapped_indices
         meas_list = probe['SD']['MeasList'][0][0]
+        self.wavelength_column = 3
+        self.wavelength_ids = np.unique(meas_list[:, self.wavelength_column]).astype(int)
+        self.wavelength_values = flatten_numeric_values(probe['SD']['Lambda'])
+        # Number of wavelength slots the source hardware drives per source.
+        # This is a fixed hardware property, not the number of wavelengths in
+        # the current probe file (which is 1 for a single-wavelength probe).
+        # Defined before the mapping below because get_wavelength_index() uses it.
+        self.n_wavelengths = 2
+        self.wavelength_index_by_id = {
+            wavelength_id: self.get_wavelength_index(wavelength_id)
+            for wavelength_id in self.wavelength_ids
+        }
         self.srcram = self.create_srcram(meas_list, 3)
         # meas_list = self.meas_list
         rhoSDS = np.zeros((meas_list.shape[0],))
@@ -37,6 +61,23 @@ class ParameterParser:
         meas_list = np.column_stack((meas_list, rhoSDS))
         self.meas_list = meas_list
         self.mapped_indices = self.map_to_measurementlist(self.srcram, self.meas_list)
+
+    def get_wavelength_index(self, wavelength_id):
+        """Return the fixed hardware slot (0-based) for a wavelength id.
+
+        The measurement-list wavelength column holds a 1-based index into
+        SD.Lambda, and the source hardware drives its wavelength slots in the
+        same order: wavelength id 1 (the first entry in SD.Lambda) maps to
+        slot 0, id 2 to slot 1, and so on. Deriving the slot from the id works
+        for any LED set (e.g. 760/850 or 690/830) and for the single-wavelength
+        split probe files, instead of being hard-coded to specific wavelengths.
+        """
+        slot = int(wavelength_id) - 1
+        if not 0 <= slot < self.n_wavelengths:
+            raise ValueError(
+                f"Wavelength id {wavelength_id} maps to slot {slot}, which is "
+                f"outside the {self.n_wavelengths} available hardware slots")
+        return slot
 
     def create_srcram(self, meas_list, iPower):
         """
@@ -54,10 +95,10 @@ class ParameterParser:
 
         # loop over unique sources
         # fill in odd states and leave even states as dark states
-        # alternate between two wavelengths for each state
+        # Alternate between all configured wavelengths for each source.
 
         # Initialize maxPower array
-        maxPower = np.round(np.logspace(3, np.log10(2**16 - 1), 7)).astype(int)
+        maxPower = np.round(np.logspace(1.7, np.log10(2**16 - 1), 7)).astype(int)
         maxPower = np.insert(maxPower, 0, 0)
 
         iState = 0
@@ -67,23 +108,17 @@ class ParameterParser:
             iSrc = int((lstS[iS] - 1) % 8)
 
 
-            srcram[iSrcMod, iState, :16] = mu.bitget(maxPower[iPower], range(0,16))
-            srcram[iSrcMod, iState, 16:20] = mu.bitget(iSrc*2, range(0,4))
-            srcram[iSrcMod, iState, 20] = 0
-            srcram[iSrcMod, iState, 30] = 0
-            if iPower == 0:
-                srcram[iSrcMod, iState, 20] = 1
-
-            iState += 2
-
-            srcram[iSrcMod, iState, :16] = mu.bitget(maxPower[iPower], range(0,16))
-            srcram[iSrcMod, iState, 16:20] = mu.bitget(iSrc*2+1, range(0,4))
-            srcram[iSrcMod, iState, 20] = 0
-            srcram[iSrcMod, iState, 30] = 0
-            if iPower == 0:
-                srcram[iSrcMod, iState, 20] = 1
-
-            iState += 2  # +2 to include a dark state
+            for wavelength_id in self.wavelength_ids:
+                wavelength_index = self.wavelength_index_by_id[wavelength_id]
+                print('wavelength_index=', wavelength_index)
+                srcram[iSrcMod, iState, :16] = mu.bitget(maxPower[iPower], range(0,16))
+                srcram[iSrcMod, iState, 16:20] = mu.bitget(
+                    iSrc*self.n_wavelengths + wavelength_index, range(0,4))
+                srcram[iSrcMod, iState, 20] = 0
+                srcram[iSrcMod, iState, 30] = 0
+                if iPower == 0:
+                    srcram[iSrcMod, iState, 20] = 1
+                iState += 2  # +2 to include a dark state
 
         # Mark sequence end
         srcram[:, (iState - 1):, 31] = 1
@@ -101,10 +136,10 @@ class ParameterParser:
 
         # loop over unique sources
         # fill in odd states and leave even states as dark states
-        # alternate between two wavelengths for each state
+        # Alternate between all configured wavelengths for each source.
 
         # Initialize maxPower array
-        maxPower = np.round(np.logspace(3, np.log10(2 ** 16 - 1), 7)).astype(int)
+        maxPower = np.round(np.logspace(1.7, np.log10(2 ** 16 - 1), 7)).astype(int)
         # maxPower = np.insert(maxPower, 0, 0)
 
         iState = 0
@@ -113,26 +148,16 @@ class ParameterParser:
             iSrcMod = int(np.ceil((lstS[iS] - 0.1) / 8)) - 1
             iSrc = int((lstS[iS] - 1) % 8)
 
-            for iPower in range(0, 7):
-                srcram[iSrcMod, iState, :16] = mu.bitget(maxPower[iPower], range(0, 16))
-                srcram[iSrcMod, iState, 16:20] = mu.bitget(iSrc * 2, range(0, 4))
-                srcram[iSrcMod, iState, 20] = 0
-                srcram[iSrcMod, iState, 30] = 0
-                # if iPower == 0:
-                #     srcram[iSrcMod, iState, 20] = 1
-                iState = iState + 1
-
-            iState = iState + 1
-            for iPower in range(0, 7):
-                srcram[iSrcMod, iState, :16] = mu.bitget(maxPower[iPower], range(0, 16))
-                srcram[iSrcMod, iState, 16:20] = mu.bitget(iSrc * 2 + 1, range(0, 4))
-                srcram[iSrcMod, iState, 20] = 0
-                srcram[iSrcMod, iState, 30] = 0
-                # if iPower == 0:
-                #     srcram[iSrcMod, iState, 20] = 1
-                iState = iState + 1
-
-            iState = iState + 1
+            for wavelength_id in self.wavelength_ids:
+                wavelength_index = self.wavelength_index_by_id[wavelength_id]
+                for iPower in range(0, 7):
+                    srcram[iSrcMod, iState, :16] = mu.bitget(maxPower[iPower], range(0, 16))
+                    srcram[iSrcMod, iState, 16:20] = mu.bitget(
+                        iSrc*self.n_wavelengths + wavelength_index, range(0, 4))
+                    srcram[iSrcMod, iState, 20] = 0
+                    srcram[iSrcMod, iState, 30] = 0
+                    iState += 1
+                iState += 1
 
         # Mark sequence end
         srcram[:, (iState - 1):, 31] = 1
@@ -151,8 +176,8 @@ class ParameterParser:
         """
 
         SSfirstDidx = int(np.max(meas_list[:, 1]) + 1)
-        if meas_list.shape[1] == 5:
-            rhoSDS = meas_list[:, 4]
+        if meas_list.shape[1] > self.wavelength_column + 1:
+            rhoSDS = meas_list[:, -1]
             lstDindices = meas_list[np.where(rhoSDS < 10)[0], 1]  # these are the SS detectors
             if lstDindices.size > 0:
                 SSfirstDidx = int(np.min(
@@ -160,7 +185,8 @@ class ParameterParser:
 
         meas_list = meas_list.astype(int)
         if srcpower_low_high is None:
-            srcpower_low_high = np.uint16([[[2] * 2] * max(meas_list[:, 1])] * max(meas_list[:, 0]))
+            srcpower_low_high = np.uint16(
+                [[[2] * self.n_wavelengths] * int(max(meas_list[:, 1]))] * int(max(meas_list[:, 0])))
 
         foo = np.where(srcram[0, :, 31] == 1)[0]
         N_STATES = foo[0] + 1
@@ -180,7 +206,8 @@ class ParameterParser:
             sourceIDs = np.squeeze(srcram[srcModule, 0:N_STATES, [16, 17, 18, 19, 30]])
             sourceIDs = sourceIDs.T
             detID = meas[1]
-            lambdaID = meas[3]
+            lambdaID = meas[self.wavelength_column]
+            wavelength_index = self.wavelength_index_by_id[lambdaID]
 
             detID0 = detID
             if detID >= SSfirstDidx:  # This is an SS detector
@@ -189,7 +216,7 @@ class ParameterParser:
             # try:
             # if some sources are never turned on but are required by the
             # measurement list, those states will be marked as nan
-            foo = (srcID - 1) % 8 * 2 + (lambdaID - 1)
+            foo = (srcID - 1) % 8 * self.n_wavelengths + wavelength_index
             bits = mu.bitget(foo, range(0,5))
             Lia = np.all(sourceIDs == bits, axis=1)
             # Lia = mu.ismember(sourceIDs, mu.bitget(foo, list(range(0, 5))), 'rows')
@@ -198,7 +225,7 @@ class ParameterParser:
             if len(lst) == 1:
                 estados[ki] = lst[0]
             else:
-                estados[ki] = lst[int(srcpower_low_high[srcID - 1, detID0 - 1, lambdaID - 1]) - 1]
+                estados[ki] = lst[int(srcpower_low_high[srcID - 1, detID0 - 1, wavelength_index]) - 1]
 
             iDark = np.where(srcram[srcModule, int(estados[ki]) + 1:N_STATES, 20] == 1)[0]
             if iDark.size > 0:
